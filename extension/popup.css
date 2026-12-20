@@ -41,3 +41,8 @@ footer{border-top:1px solid var(--line);padding-top:10px;font-size:11px;color:va
 .presets .row{margin:0;color:var(--fg);font-size:13px}
 .presets .row small{overflow-wrap:anywhere}
 label small{color:var(--mut)}
+h3{font-size:13px;margin:12px 0 6px}
+button.wide{width:100%}
+.addrow{display:flex;gap:6px;margin-top:8px}
+.addrow input{flex:1;margin:0;padding:7px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:13px ui-monospace,Consolas,monospace}
+.list li.empty{color:var(--mut);border-style:dashed}

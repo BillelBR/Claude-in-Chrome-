@@ -19,7 +19,7 @@ import { WebSocketServer } from "ws";
 import { z } from "zod";
 import { formatSnapshot, formatLayout } from "./format.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const log = (...a) => console.error("[browser-bridge]", ...a); // stdout belongs to MCP
 
 // ---------- config ----------

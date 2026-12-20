@@ -17,7 +17,24 @@ async function render() {
   $("enabled").checked = local.enabled;
   if (document.activeElement !== $("port")) $("port").value = local.port;
   if (document.activeElement !== $("token")) $("token").value = local.token;
-  if (document.activeElement !== $("deny")) $("deny").value = local.denyCustom.join("\n");
+  const cl = $("customList");
+  cl.textContent = "";
+  for (const site of local.denyCustom) {
+    const li = document.createElement("li");
+    const sp = document.createElement("span"); sp.textContent = site;
+    const rm = document.createElement("button"); rm.textContent = "Remove"; rm.setAttribute("aria-label", `Remove ${site}`);
+    rm.addEventListener("click", async () => {
+      const cur = (await chrome.storage.local.get({ denyCustom: [] })).denyCustom.filter((x) => x !== site);
+      await chrome.storage.local.set({ denyCustom: cur });
+    });
+    li.append(sp, rm);
+    cl.append(li);
+  }
+  if (!local.denyCustom.length) { const li = document.createElement("li"); li.className = "empty"; li.textContent = "None yet."; cl.append(li); }
+  const curHost = hostOf(tab && tab.url);
+  $("blockThis").hidden = !curHost || !isWeb(tab.url);
+  $("blockThis").textContent = `Block ${curHost}`;
+  $("blockThis").disabled = hostMatches(curHost, deny);
   const ul0 = $("presets");
   ul0.textContent = "";
   for (const p of PRESETS) {
@@ -114,11 +131,24 @@ $("savePair").addEventListener("click", async () => {
   await chrome.storage.local.set({ port, token });
   $("pairNote").textContent = "Saved.";
 });
-$("saveDeny").addEventListener("click", async () => {
-  const denyCustom = $("deny").value.split(/\r?\n/).map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "")).filter(Boolean);
-  await chrome.storage.local.set({ denyCustom });
-  $("denyNote").textContent = "Saved.";
-  render();
+// "https://www.Example.com/path" -> "www.example.com"; keeps a leading "*."
+function cleanSite(raw) {
+  let s = String(raw).trim().toLowerCase().replace(/^https?:\/\//, "").replace(/[\/?#].*$/, "").replace(/:\d+$/, "");
+  return /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(s) ? s : "";
+}
+async function addSite(raw) {
+  const site = cleanSite(raw);
+  if (!site) { $("denyNote").textContent = "That does not look like a site. Example: example.com or *.example.com"; return false; }
+  const cur = (await chrome.storage.local.get({ denyCustom: [] })).denyCustom;
+  if (!cur.includes(site)) await chrome.storage.local.set({ denyCustom: [...cur, site] });
+  $("denyNote").textContent = `${site} is blocked. If a tab on it was shared, sharing stops at the next command.`;
+  return true;
+}
+$("addSite").addEventListener("click", async () => { if (await addSite($("newSite").value)) $("newSite").value = ""; });
+$("newSite").addEventListener("keydown", async (e) => { if (e.key === "Enter") { if (await addSite($("newSite").value)) $("newSite").value = ""; } });
+$("blockThis").addEventListener("click", async () => {
+  const host = hostOf(currentTab && currentTab.url);
+  if (host && await addSite(host)) await send({ cmd: "unshare", tabId: currentTab.id });
 });
 $("allOn").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: [] }); });
 $("allOff").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: PRESETS.map((p) => p.id) }); });

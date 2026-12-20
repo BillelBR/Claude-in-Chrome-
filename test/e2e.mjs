@@ -246,6 +246,24 @@ try {
   await pop2.locator('#presets input[data-id="paypal"]').click();
   await pop2.waitForTimeout(300);
   check("and back on", (await sw.evaluate(async () => (await chrome.storage.local.get({ denyOff: [] })).denyOff)).length === 0);
+  const custom = () => sw.evaluate(async () => (await chrome.storage.local.get({ denyCustom: [] })).denyCustom);
+  await pop2.fill("#newSite", "https://WWW.MyBank.com/login?x=1");
+  await pop2.click("#addSite");
+  await pop2.waitForTimeout(300);
+  check("adding a site cleans it and saves it", JSON.stringify(await custom()) === '["www.mybank.com"]', JSON.stringify(await custom()));
+  check("the added site is listed", /www\.mybank\.com/.test(await pop2.textContent("#customList")));
+  await pop2.fill("#newSite", "not a site!!");
+  await pop2.press("#newSite", "Enter");
+  check("something that is not a site is refused", (await custom()).length === 1 && /does not look like a site/.test(await pop2.textContent("#denyNote")));
+  await pop2.fill("#newSite", "*.corp.test");
+  await pop2.press("#newSite", "Enter");
+  await pop2.waitForTimeout(300);
+  check("Enter adds too, wildcard kept", (await custom()).includes("*.corp.test"));
+  await pop2.screenshot({ path: path.join(root, "test", "popup-custom.png") });
+  await pop2.click('#customList button[aria-label="Remove www.mybank.com"]');
+  await pop2.waitForTimeout(300);
+  check("a site can be removed", JSON.stringify(await custom()) === '["*.corp.test"]', JSON.stringify(await custom()));
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyCustom: [] }); });
   await pop2.close();
 
   // blocked list

@@ -57,7 +57,7 @@ Open the popup, *Blocked sites*. Every built-in group has its own switch, so you
 | Stripe | dashboard.stripe.com, checkout.stripe.com, js.stripe.com |
 | Google Pay | pay.google.com |
 
-You can also add your own sites (one per line, `*.example.com` includes subdomains). Switching a group off means Claude may act on that site in a tab you shared. Passwords and card numbers stay refused whatever you choose.
+You can also add your own sites: type one (`example.com`, or `*.example.com` to include subdomains) and press Add, or press **Block this site** while you are on it. Each one has a Remove button. Switching a group off means Claude may act on that site in a tab you shared. Passwords and card numbers stay refused whatever you choose.
 
 ## Seeing a page like a person
 

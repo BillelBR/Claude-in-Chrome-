@@ -5,3 +5,4 @@ test/popup.png
 test/*.jpg
 test/popup-blocked.png
 dist/
+test/popup-custom.png
