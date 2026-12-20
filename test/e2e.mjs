@@ -114,7 +114,7 @@ const call = async (name, args = {}) => {
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check("server lists 21 tools", tools.length === 21, tools.join(","));
+  check("server lists 22 tools", tools.length === 22, tools.join(","));
 
   // not connected yet
   let r = await call("browser_tabs");
@@ -487,6 +487,12 @@ try {
   check("layout: the canvas is listed with its position", !!cvm, lay);
   r = await call("browser_snapshot", { tabId });
   const learn = ref("Learn more");
+  r2 = await call("browser_find", { tabId, text: "learn more" });
+  check("find: text with its position, centre and the ref that holds it", new RegExp(`"Learn more" @\\d+,\\d+ \\d+×\\d+ <button> centre \\d+,\\d+\\s+inside \\[${learn}\\]`).test(r2.text), r2.text + " | " + learn);
+  r2 = await call("browser_find", { tabId, text: "Card title" });
+  check("find: text that is not a button says to use the mouse", /<h2>/.test(r2.text) && /browser_mouse/.test(r2.text), r2.text);
+  r2 = await call("browser_find", { tabId, text: "no such words here" });
+  check("find: nothing found is said plainly", /No visible text/.test(r2.text), r2.text);
   r2 = await call("browser_inspect", { tabId, ref: learn });
   check("inspect: exact button styles", /background: #ff8800/.test(r2.text) && /radius \(tl tr br bl\): 6px 6px 6px 6px/.test(r2.text) && /padding \(top right bottom left\): 8 16 8 16/.test(r2.text), r2.text);
   check("inspect: parents are described (the card, with its padding and colour)", /parent: section#card[^\n]*bg #ffffff padding 16 16 16 16/.test(r2.text), r2.text);

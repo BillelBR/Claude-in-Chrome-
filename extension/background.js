@@ -716,6 +716,12 @@ async function dispatch(method, p) {
       await addLog(method, hostOf(tab.url));
       return r;
     }
+    case "page.find": {
+      const tab = await guard(p.tabId);
+      const r = await inPage(tab.id, findFn, [String(p.text), Math.min(Number(p.limit) || 15, 50)]);
+      await addLog(method, hostOf(tab.url));
+      return r;
+    }
     case "page.inspect": {
       const tab = await guard(p.tabId);
       let f = 0, l = null;
@@ -937,7 +943,7 @@ function snapshotFn(deny, opts) {
 
   const refMap = new Map();
   globalThis.__bbRefs = refMap; // refs live here, so the page's own markup is never touched and shadow DOM works
-  const SEL = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[role=option],[contenteditable=""],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"])';
+  const SEL = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[role=option],[role=treeitem],[role=slider],[role=spinbutton],[role=menuitemcheckbox],[role=menuitemradio],[role=row][aria-selected],[role=gridcell][aria-selected],[contenteditable=""],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"])';
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return false;
@@ -1033,7 +1039,7 @@ function snapshotFn(deny, opts) {
   }
   let raw = (document.body && document.body.innerText) || "";
   // innerText does not reach into shadow roots: add their text at the end
-  const inner = shadows.map((r) => Array.from(r.children).map((c) => c.innerText || "").join("\n").trim()).filter(Boolean);
+  const inner = shadows.map((r) => Array.from(r.children).filter((c) => !/^(style|script|template|link)$/i.test(c.tagName)).map((c) => c.innerText || "").join("\n").trim()).filter(Boolean);
   if (inner.length) raw += "\n\n[text inside shadow components]\n" + inner.join("\n");
   const text = raw.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   return {
@@ -1249,6 +1255,37 @@ function uploadFn(deny, ref, name, mime, b64) {
 // what the page loaded before the bridge started watching
 function perfFn() {
   return { entries: performance.getEntriesByType("resource").slice(-60).map((e) => ({ url: e.name, kind: e.initiatorType, ms: Math.round(e.duration), size: e.transferSize })) };
+}
+
+// where is this text on the page? (also inside shadow roots), and which element with a ref holds it
+function findFn(deny, text, limit) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This page is on the blocked list." };
+  const needle = String(text).toLowerCase();
+  const rev = new Map();
+  if (globalThis.__bbRefs) for (const [k, v] of globalThis.__bbRefs) rev.set(v, k);
+  const out = [];
+  const visit = (root) => {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (w.nextNode() && out.length < limit) {
+      const n = w.currentNode;
+      if (!n.nodeValue.toLowerCase().includes(needle)) continue;
+      const el = n.parentElement;
+      if (!el || /^(script|style|noscript|template)$/i.test(el.tagName)) continue;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === "hidden" || cs.display === "none" || parseFloat(cs.opacity) === 0) continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const r = range.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      let ref = null;
+      for (let q = el; q; q = q.parentElement || (q.getRootNode() && q.getRootNode().host)) if (rev.has(q)) { ref = rev.get(q); break; }
+      out.push({ text: n.nodeValue.replace(/\s+/g, " ").trim().slice(0, 80), rect: [Math.round(r.left + scrollX), Math.round(r.top + scrollY), Math.round(r.width), Math.round(r.height)], ref, tag: el.tagName.toLowerCase(), inView: r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth });
+    }
+    for (const e of root.querySelectorAll("*")) if (e.shadowRoot && out.length < limit) visit(e.shadowRoot);
+  };
+  visit(document.body);
+  return { matches: out };
 }
 
 // ----- picture helpers (run in the page) -----

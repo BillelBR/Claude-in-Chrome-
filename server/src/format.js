@@ -169,3 +169,11 @@ export function formatDownloads(r) {
     return `#${i.id} ${i.name || "(name pending)"}  ${i.state}${i.error ? ` (${i.error})` : ""}  ${size}  from ${i.host}${i.path ? `\n    path: ${i.path}` : ""}`;
   }).join("\n");
 }
+
+export function formatFind(r, text) {
+  if (!r.matches.length) return `No visible text containing ${JSON.stringify(text)}.`;
+  return r.matches.map((m) => {
+    const cx = Math.round(m.rect[0] + m.rect[2] / 2), cy = Math.round(m.rect[1] + m.rect[3] / 2);
+    return `${JSON.stringify(m.text)} ${box(m.rect)} <${m.tag}> centre ${cx},${cy}${m.ref ? `  inside [${m.ref}] (use browser_click)` : "  not a ref element (use browser_mouse at the centre)"}${m.inView ? "" : "  (off-screen)"}`;
+  }).join("\n");
+}

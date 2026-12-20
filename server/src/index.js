@@ -18,9 +18,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
-import { formatSnapshot, formatLayout, formatInspect, formatColors, formatConsole, formatNetwork, formatDownloads } from "./format.js";
+import { formatSnapshot, formatLayout, formatInspect, formatColors, formatFind, formatConsole, formatNetwork, formatDownloads } from "./format.js";
 
-const VERSION = "0.3.2";
+const VERSION = "0.3.3";
 const log = (...a) => console.error("[browser-bridge]", ...a); // stdout belongs to MCP
 
 // ---------- config ----------
@@ -258,6 +258,12 @@ server.registerTool("browser_screenshot", {
   content.push({ type: "text", text: notes.join("\n") });
   return { content };
 }));
+
+server.registerTool("browser_find", {
+  description: "Find where some text is on the page: its position and size in page coordinates (the same as snapshot and layout), its centre, and the ref of the clickable element that holds it, if there is one. Use it to locate things that are not in the element list, such as layer names in a design tool, then act with browser_click (ref) or browser_mouse (centre), or look with browser_screenshot region.",
+  inputSchema: { tabId, text: z.string().min(1).max(200), limit: z.number().int().min(1).max(50).optional() },
+  annotations: { readOnlyHint: true },
+}, wrap(async ({ tabId, text, limit }) => ok(untrusted(formatFind(await call("page.find", { tabId, text, limit }, 30000), text)))));
 
 server.registerTool("browser_inspect", {
   description: "Every style a designer needs for ONE element, as the browser computed it: position and size, font (family, size, weight, line height, letter spacing, colour), background, border, corner radii, padding, margin, shadow, flex/grid settings, the measured gaps between its children, and its three parent boxes. Give a ref, or x and y (page coordinates) for what is at that spot.",

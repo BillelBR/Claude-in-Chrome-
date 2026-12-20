@@ -95,6 +95,7 @@ Numbers from the page's own structure (`layout`, `inspect`) are exact. What Clau
 | `browser_tabs` | List the tabs you shared |
 | `browser_snapshot` | Read a tab: title, address, interactive elements with refs (`e12`, iframes included), position and page area of each, visible text |
 | `browser_layout` | Structure in reading order with position, size, padding, gap, radius, shadow and colour; headings; images; design summary and text styles |
+| `browser_find` | Where some text is on the page (position, centre, and the ref that holds it): finds things that are not in the element list, such as layer names |
 | `browser_inspect` | Every computed style of one element (by ref or position) |
 | `browser_colors` | Exact colours of pixels and palette of a region, as painted (works on canvas) |
 | `browser_click` | Click an element by ref (`real` = a real mouse click) |
