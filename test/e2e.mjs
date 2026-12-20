@@ -55,6 +55,20 @@ customElements.define("x-card", class extends HTMLElement {
 </main>
 <div style="height:3000px">tall</div>
 <div style="position:fixed;bottom:0;left:0;right:0;height:40px;background:#f0f879">Fixed bar</div>`;
+const DARK = `<!doctype html><title>Dark app</title><body style="margin:0"><div style="background:#2c2c2c;min-height:100vh;color:#fff;font-family:Arial">
+<header style="display:flex;gap:24px;padding:12px 20px;background:#1c1c1c"><b>Logo</b><a href="#" style="color:#7cc4f8">Docs</a><a href="#" style="color:#7cc4f8">Pricing</a></header>
+<div style="display:flex;gap:20px;padding:20px">
+<aside style="width:240px;background:#383838;border-radius:8px;padding:12px"><h3 style="margin:0 0 8px">Layers</h3><p>one</p></aside>
+<main style="flex:1">
+<section id=card style="background:#fff;color:#111;border-radius:12px;padding:16px;box-shadow:0 4px 12px rgba(0,0,0,.25);width:360px">
+<h2 style="margin:0 0 12px;font:700 24px/30px Georgia">Card title</h2>
+<p style="margin:0 0 12px;font:400 14px/20px Arial">Body text of the card.</p>
+<button style="padding:8px 16px;border-radius:6px;background:#ff8800;color:#000;border:0">Learn more</button>
+</section>
+<canvas id=cv width=300 height=120 style="display:block;margin-top:20px"></canvas>
+</main></div></div>
+<div style="padding:20px;color:#ccc">${"Long text for the reading limit. ".repeat(400)}</div>
+<script>const c=document.getElementById("cv").getContext("2d");c.fillStyle="#ff8800";c.fillRect(0,0,300,120);c.fillStyle="#0066ff";c.fillRect(150,0,150,120);</script>`;
 const FRAME = `<!doctype html><title>Inner</title><body><h2>Frame says hi</h2>
 <label for=n>Inner name</label><input id=n>
 <button onclick="document.getElementById('fout').textContent='Frame got: '+document.getElementById('n').value">Inner go</button><p id=fout></p>`;
@@ -63,6 +77,7 @@ const srv = http.createServer((req, res) => {
   if (req.url.startsWith("/missing")) { res.statusCode = 404; res.end("nope"); return; }
   if (req.url.startsWith("/file.txt")) { res.setHeader("content-type", "text/plain"); res.setHeader("content-disposition", 'attachment; filename="hello.txt"'); res.end("hello from the server"); return; }
   res.setHeader("content-type", "text/html");
+  if (req.url.startsWith("/dark")) { res.end(DARK); return; }
   res.end(req.url.startsWith("/second") ? "<title>Second page</title><h1>Second</h1>" : req.url.startsWith("/frame") ? FRAME : PAGE(srv.address().port));
 }).listen(0, "127.0.0.1");
 await new Promise((r) => srv.once("listening", r));
@@ -99,7 +114,7 @@ const call = async (name, args = {}) => {
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check("server lists 19 tools", tools.length === 19, tools.join(","));
+  check("server lists 21 tools", tools.length === 21, tools.join(","));
 
   // not connected yet
   let r = await call("browser_tabs");
@@ -456,6 +471,53 @@ try {
   r2 = await noAnswer;
   check("closing the approval window counts as no", r2.err && /did not allow/.test(r2.text), r2.text);
   await setBridge({ confirmMode: "off" });
+
+  // ---- reading a design precisely ----
+  await call("browser_navigate", { tabId, url: base + "/dark" });
+  r = await call("browser_layout", { tabId });
+  const lay = r.text;
+  fs.writeFileSync(path.join(root, "test", "out-layout.txt"), lay);
+  check("layout: the page background is what is really painted (dark), not the empty body", /Page background: #2c2c2c/.test(lay), lay.slice(-1600));
+  check("layout: says that a canvas is on screen and its content is not in the structure", /canvas \d+%/.test(lay) && /look at a screenshot/.test(lay), lay.slice(-1600));
+  check("layout: blocks carry padding, gap, radius, shadow and colour", /- header .*flex row.*bg #1c1c1c.*pad 12 20 12 20.*gap 24/.test(lay) && /section#card[^\n]*bg #ffffff[^\n]*pad 16[^\n]*radius 12[^\n]*shadow/.test(lay), lay.slice(0, 1500));
+  check("layout: the sidebar and the main column are separate blocks in reading order", /- aside[^\n]*bg #383838/.test(lay) && lay.indexOf("- aside") < lay.indexOf("- main"), lay.slice(0, 1500));
+  check("layout: text styles list font, size, line height, weight and colour", /Georgia 24px\/30px w700 #111111/.test(lay) && /Arial 14px\/20px w400 #111111/.test(lay), lay.slice(-1200));
+  check("layout: spacing and radii are summarised", /Spacing values in px[^\n]*16/.test(lay) && /Corner radii: [^\n]*12px/.test(lay), lay.slice(-1200));
+  const cvm = lay.match(/canvas @(\d+),(\d+) 300×120/);
+  check("layout: the canvas is listed with its position", !!cvm, lay);
+  r = await call("browser_snapshot", { tabId });
+  const learn = ref("Learn more");
+  r2 = await call("browser_inspect", { tabId, ref: learn });
+  check("inspect: exact button styles", /background: #ff8800/.test(r2.text) && /radius \(tl tr br bl\): 6px 6px 6px 6px/.test(r2.text) && /padding \(top right bottom left\): 8 16 8 16/.test(r2.text), r2.text);
+  check("inspect: parents are described (the card, with its padding and colour)", /parent: section#card[^\n]*bg #ffffff padding 16 16 16 16/.test(r2.text), r2.text);
+  const hm = lay.match(/h2 "Card title" @(\d+),(\d+)/);
+  r2 = await call("browser_inspect", { tabId, x: Number(hm[1]) + 5, y: Number(hm[2]) + 5 });
+  check("inspect by position: font, size, weight, line height, colour, gaps between children", /Georgia/.test(r2.text) && /24px \/ line 30px; weight 700/.test(r2.text) && /colour #111111/.test(r2.text), r2.text);
+  r2 = await call("browser_inspect", { tabId, ref: learn });
+  r2 = await call("browser_inspect", { tabId, x: 5, y: 5 });
+  check("inspect: the page header is found by position", !r2.err && /header/.test(r2.text) && /padding \(top right bottom left\): 12 20 12 20/.test(r2.text), r2.text);
+  const cx = Number(cvm[1]), cy = Number(cvm[2]);
+  r2 = await call("browser_colors", { tabId, points: [{ x: cx + 40, y: cy + 40 }, { x: cx + 230, y: cy + 40 }, { x: 3, y: 300 }] });
+  const near = (hexa, hexb) => [1, 3, 5].every((i) => Math.abs(parseInt(hexa.slice(i, i + 2), 16) - parseInt(hexb.slice(i, i + 2), 16)) <= 2);
+  const cols = [...r2.text.matchAll(/@[\d.]+,[\d.]+\s+(#[0-9a-f]{6})/g)].map((m) => m[1]);
+  check("colors: exact pixels on a canvas (orange, blue) and on the page background", cols.length === 3 && near(cols[0], "#ff8800") && near(cols[1], "#0066ff") && near(cols[2], "#2c2c2c"), r2.text);
+  r2 = await call("browser_colors", { tabId, region: { x: cx, y: cy, w: 300, h: 120 } });
+  check("colors: the palette of a region with shares", /#ff8800\s+(49|50|51)(\.\d)?%/.test(r2.text) && /#0066ff\s+(49|50|51)(\.\d)?%/.test(r2.text), r2.text);
+  r2 = await call("browser_screenshot", { tabId, region: { x: cx, y: cy, w: 200, h: 100 } });
+  check("region screenshot: the screen's own pixels, lossless", !r2.err && r2.image.mimeType === "image/png" && dims(r2.text)[0] === 200 && dims(r2.text)[1] === 100 && /200×100 real screen pixels/.test(r2.text), r2.text);
+  r2 = await call("browser_screenshot", { tabId, region: { x: cx, y: cy, w: 200, h: 100 }, zoom: 2 });
+  check("region screenshot with zoom is enlarged", dims(r2.text)[0] === 400 && dims(r2.text)[1] === 200 && /enlarged/.test(r2.text), r2.text);
+  r2 = await call("browser_screenshot", { tabId, region: { x: 0, y: 0, w: 5000, h: 100 } });
+  check("a region bigger than the window is explained", r2.err && /bigger than the visible window/.test(r2.text), r2.text);
+  r2 = await call("browser_screenshot", { tabId, fullPage: true, maxWidth: 2200 });
+  check("maxWidth keeps more of the detail", !r2.err && dims(r2.text)[0] >= 1200, r2.text);
+  r2 = await call("browser_layout", { tabId, ref: learn });
+  check("layout of one element only", !r2.err && !/Layers/.test(r2.text), r2.text.slice(0, 600));
+  r = await call("browser_snapshot", { tabId });
+  const small = r.text.length;
+  r2 = await call("browser_snapshot", { tabId, maxText: 20000 });
+  check("snapshot maxText lets Claude read much more of a long page", r2.text.length > small + 5000, `${small} -> ${r2.text.length}`);
+  await call("browser_navigate", { tabId, url: base + "/second" });
 
   // ---- popup: powers and confirmation setting ----
   const pop3 = await ctx.newPage();

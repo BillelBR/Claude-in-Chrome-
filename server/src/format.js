@@ -43,6 +43,10 @@ function blockLines(nodes, depth, out) {
     const bits = [`${"  ".repeat(depth)}- ${n.tag}${n.role ? ` role=${n.role}` : ""} ${box(n.rect)}  ${n.how}`];
     if (n.pinned) bits.push(n.pinned);
     if (n.bg) bits.push(`bg ${n.bg}`);
+    if (n.pad) bits.push(`pad ${n.pad}`);
+    if (n.gap) bits.push(`gap ${n.gap}`);
+    if (n.radius) bits.push(`radius ${n.radius}`);
+    if (n.shadow) bits.push("shadow");
     const c = [];
     if (n.links) c.push(`${n.links} links`);
     if (n.buttons) c.push(`${n.buttons} buttons`);
@@ -77,15 +81,55 @@ export function formatLayout(r, tabId) {
     for (const f of r.frames) L.push(`iframe ${box(f.rect)} ${f.src}`);
   }
   L.push("", "## Design summary");
+  const media = d.media.length ? `; the rest shows ${d.media.map((m) => `${m.value} ${m.share}%`).join(", ")} (its content is not in the page's structure: look at a screenshot)` : "";
+  L.push(`What is painted on screen (sampled): ${pct(d.visibleBackgrounds)}${media}`);
   L.push(`Page background: ${d.pageBackground}${d.darkScheme ? " (the browser prefers dark mode)" : ""}`);
   L.push(`Body text: ${d.bodyText.font}, ${d.bodyText.size}, line height ${d.bodyText.lineHeight}, colour ${d.bodyText.color || "?"}`);
   L.push(`Fonts (by amount of text): ${pct(d.fonts)}`);
   L.push(`Text sizes: ${pct(d.sizes)}`);
+  L.push(`Font weights: ${pct(d.weights)}`);
   L.push(`Text colours: ${pct(d.textColors)}`);
-  L.push(`Background colours (by area): ${pct(d.backgrounds)}`);
   L.push(`Accent colours (buttons and links): ${pct(d.accents)}`);
   L.push(`Corner radii: ${pct(d.radii)}`);
+  L.push(`Shadows: ${pct(d.shadows)}`);
+  L.push(`Borders: ${pct(d.borders)}`);
+  L.push(`Spacing values in px (paddings and gaps, most used first): ${d.spacing.map((x) => x.value).join(", ") || "none"}`);
+  L.push("", "## Text styles (most used first: font, size, weight, line height, colour)");
+  for (const t of d.textStyles) L.push(`${t.font} ${t.size}/${t.lineHeight} w${t.weight}${t.letterSpacing ? ` spacing ${t.letterSpacing}` : ""} ${t.color || ""}  e.g. ${JSON.stringify(t.sample)}`);
   return { head: L.slice(0, 3).join("\n"), body: L.slice(3).join("\n") };
+}
+
+export function formatInspect(r) {
+  const L = [];
+  L.push(`${r.tag}  ${box(r.rect)}  display ${r.display}${r.text ? `  text ${JSON.stringify(r.text)}` : ""}`);
+  if (r.flex) L.push(`flex: ${r.flex}`);
+  if (r.grid) L.push(`grid: ${r.grid}`);
+  const f = r.font;
+  L.push(`font: ${f.family}; ${f.size} / line ${f.lineHeight}; weight ${f.weight}${f.style !== "normal" ? " " + f.style : ""}; spacing ${f.letterSpacing}; align ${f.align}${f.transform !== "none" ? "; " + f.transform : ""}${f.decoration !== "none" ? "; " + f.decoration : ""}; colour ${f.color}`);
+  L.push(`background: ${r.background.color || "none"}${r.background.image ? `; image ${r.background.image}` : ""}`);
+  if (r.border) L.push(`border: ${r.border.width.join(" ")} ${r.border.style} ${r.border.color}`);
+  L.push(`radius (tl tr br bl): ${r.radius.join(" ")}`);
+  L.push(`padding (top right bottom left): ${r.padding.join(" ")}   margin: ${r.margin.join(" ")}`);
+  if (r.shadow) L.push(`shadow: ${r.shadow}`);
+  if (r.opacity != null) L.push(`opacity: ${r.opacity}`);
+  if (r.overflow) L.push(`overflow: ${r.overflow}`);
+  if (r.zIndex) L.push(`z-index: ${r.zIndex}`);
+  if (r.transform) L.push(`transform: ${r.transform}`);
+  if (r.filter) L.push(`filter: ${r.filter}`);
+  L.push(`children: ${r.children}${r.childGaps ? `, ${r.childDirection}, gaps between them (px): ${r.childGaps.join(", ")}` : ""}`);
+  for (const p of r.parents) L.push(`parent: ${p.tag} ${box(p.rect)} display ${p.display}${p.flex ? ` (${p.flex})` : ""}${p.grid ? ` (${p.grid})` : ""} bg ${p.background || "none"} padding ${p.padding.join(" ")}`);
+  return L.join("\n");
+}
+
+export function formatColors(r) {
+  const L = [];
+  for (const p of r.points) L.push(`@${p.x},${p.y}  ${p.color || "(" + p.error + ")"}`);
+  if (r.palette) {
+    L.push(`Region ${r.region.pixels[0]}×${r.region.pixels[1]} px (${r.region.sampled} sampled). Main colours, most used first:`);
+    for (const c of r.palette) L.push(`${c.color}  ${c.share}%`);
+  }
+  L.push("(Colours as painted on screen: anti-aliased edges blend. The screen's colour profile can shift them slightly.)");
+  return L.join("\n");
 }
 
 const time = (t) => new Date(t).toLocaleTimeString();

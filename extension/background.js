@@ -193,9 +193,9 @@ async function lastFrame(tabId) {
 }
 
 const MAX_FRAMES = 8;
-async function takeSnapshot(tab) {
+async function takeSnapshot(tab, opts = {}) {
   const { deny } = await getLocal();
-  const results = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: snapshotFn, args: [deny] });
+  const results = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: snapshotFn, args: [deny, opts] });
   const main = results.find((r) => r.frameId === 0);
   if (!main || !main.result || main.result.error) throw new Error((main && main.result && main.result.error) || "The page could not be read.");
   const map = {};
@@ -234,32 +234,98 @@ async function capture(tab) {
   lastShot = Date.now();
   return createImageBitmap(await (await fetch(dataUrl)).blob());
 }
-async function encodeJpeg(canvas, quality = 0.72) {
-  const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+async function encodeImage(canvas, png, quality = 0.86) {
+  const blob = await canvas.convertToBlob(png ? { type: "image/png" } : { type: "image/jpeg", quality });
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(s);
+  return { data: btoa(s), mime: png ? "image/png" : "image/jpeg" };
 }
-// Cut a region out of a bitmap or canvas, shrink it to at most maxW wide, return a JPEG.
-async function jpegOf(src, sx, sy, sw, sh, maxW = 1500) {
-  const k = Math.min(1, maxW / sw);
+// Cut a region out of a bitmap or canvas, shrink it to at most maxW wide (or enlarge it by `zoom`), return a picture.
+async function jpegOf(src, sx, sy, sw, sh, maxW = 1600, zoom = 0, png = false) {
+  const k = zoom ? Math.min(zoom, 2400 / Math.max(sw, sh)) : Math.min(1, maxW / sw);
   const w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(sh * k));
   const c = new OffscreenCanvas(w, h);
   const g = c.getContext("2d");
   g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
   g.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
-  return { data: await encodeJpeg(c), width: w, height: h };
+  return { ...(await encodeImage(c, png)), width: w, height: h };
 }
 async function toFront(tab) { await chrome.tabs.update(tab.id, { active: true }); await sleep(150); }
 
-async function shotVisible(tab) {
+async function shotVisible(tab, maxW) {
   await toFront(tab);
   const bmp = await capture(tab);
-  return jpegOf(bmp, 0, 0, bmp.width, bmp.height);
+  return jpegOf(bmp, 0, 0, bmp.width, bmp.height, maxW);
 }
 
-async function shotFull(tab) {
+// a part of the page at the screen's own resolution (optionally enlarged) so small text and details can be read
+async function shotRegion(tab, rg, zoom) {
+  const x = Number(rg.x), y = Number(rg.y), w = Number(rg.w), h = Number(rg.h);
+  if (![x, y, w, h].every(Number.isFinite) || w < 2 || h < 2) throw new Error("region needs x, y, w and h (page coordinates, w and h at least 2).");
+  await toFront(tab);
+  const win = await inPage(tab.id, pageInfoFn);
+  if (w > win.iw + 1 || h > win.ih + 1) throw new Error(`The region (${Math.round(w)}×${Math.round(h)}) is bigger than the visible window (${win.iw}×${win.ih}). Use a smaller region, or fullPage for the whole page.`);
+  const v = await inPage(tab.id, pointFn, [x + w / 2, y + h / 2]);
+  const sx = x + w / 2 - v.x, sy = y + h / 2 - v.y; // scroll position after centring
+  await sleep(150);
+  const bmp = await capture(tab);
+  const k = bmp.width / v.iw;
+  const x0 = Math.max(0, Math.round((x - sx) * k)), y0 = Math.max(0, Math.round((y - sy) * k));
+  const x1 = Math.min(bmp.width, Math.round((x - sx + w) * k)), y1 = Math.min(bmp.height, Math.round((y - sy + h) * k));
+  if (x1 - x0 < 2 || y1 - y0 < 2) throw new Error("The region is outside the visible part of the page.");
+  const z = zoom ? Math.max(1, Math.min(4, Number(zoom))) * 1 : 0;
+  const out = await jpegOf(bmp, x0, y0, x1 - x0, y1 - y0, 2000, z || (x1 - x0 < 1000 ? 1 : 0), (x1 - x0) * (y1 - y0) < 1500000);
+  out.nativePixels = [x1 - x0, y1 - y0];
+  return out;
+}
+
+// exact colours of pixels (what is painted, so it also works on canvas, images and video)
+async function shotColors(tab, p) {
+  const pts = (Array.isArray(p.points) ? p.points : []).slice(0, 40);
+  const rg = p.region;
+  if (!pts.length && !rg) throw new Error("Give points (a list of {x,y}) or a region {x,y,w,h}, in page coordinates.");
+  await toFront(tab);
+  const c0 = rg ? { x: Number(rg.x) + Number(rg.w) / 2, y: Number(rg.y) + Number(rg.h) / 2 } : { x: Number(pts[0].x), y: Number(pts[0].y) };
+  const v = await inPage(tab.id, pointFn, [c0.x, c0.y]);
+  const sx = c0.x - v.x, sy = c0.y - v.y;
+  await sleep(150);
+  const bmp = await capture(tab);
+  const k = bmp.width / v.iw;
+  const cv = new OffscreenCanvas(bmp.width, bmp.height);
+  const g = cv.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0);
+  const hex = (r, gg, b) => "#" + [r, gg, b].map((n) => Math.round(n).toString(16).padStart(2, "0")).join("");
+  const out = { points: [], palette: null };
+  for (const pt of pts) {
+    const px = Math.round((Number(pt.x) - sx) * k), py = Math.round((Number(pt.y) - sy) * k);
+    if (px < 0 || py < 0 || px >= bmp.width || py >= bmp.height) { out.points.push({ x: pt.x, y: pt.y, error: "not in the visible part (scroll there first)" }); continue; }
+    const d = g.getImageData(px, py, 1, 1).data;
+    out.points.push({ x: pt.x, y: pt.y, color: hex(d[0], d[1], d[2]) });
+  }
+  if (rg) {
+    const x0 = Math.max(0, Math.round((Number(rg.x) - sx) * k)), y0 = Math.max(0, Math.round((Number(rg.y) - sy) * k));
+    const x1 = Math.min(bmp.width, Math.round((Number(rg.x) + Number(rg.w) - sx) * k)), y1 = Math.min(bmp.height, Math.round((Number(rg.y) + Number(rg.h) - sy) * k));
+    if (x1 - x0 < 1 || y1 - y0 < 1) throw new Error("The region is outside the visible part of the page. Scroll there first, or use a smaller region.");
+    const step = Math.max(1, Math.floor(Math.sqrt(((x1 - x0) * (y1 - y0)) / 60000)));
+    const img = g.getImageData(x0, y0, x1 - x0, y1 - y0);
+    const buckets = new Map();
+    let n = 0;
+    for (let yy = 0; yy < img.height; yy += step) for (let xx = 0; xx < img.width; xx += step) {
+      const i = (yy * img.width + xx) * 4;
+      const key = (img.data[i] >> 3) * 1024 + (img.data[i + 1] >> 3) * 32 + (img.data[i + 2] >> 3);
+      const b = buckets.get(key) || { r: 0, g: 0, b: 0, n: 0 };
+      b.r += img.data[i]; b.g += img.data[i + 1]; b.b += img.data[i + 2]; b.n++;
+      buckets.set(key, b); n++;
+    }
+    out.palette = [...buckets.values()].sort((a, b) => b.n - a.n).slice(0, 8).map((b) => ({ color: hex(b.r / b.n, b.g / b.n, b.b / b.n), share: Math.round((b.n / n) * 1000) / 10 }));
+    out.region = { pixels: [x1 - x0, y1 - y0], sampled: n };
+  }
+  return out;
+}
+
+async function shotFull(tab, maxW = 1400) {
   await toFront(tab);
   const info = await inPage(tab.id, pageInfoFn);
   const step = info.ih;
@@ -284,7 +350,7 @@ async function shotFull(tab) {
   const g = canvas.getContext("2d");
   g.fillStyle = "#fff"; g.fillRect(0, 0, canvas.width, H);
   for (const t of tiles) g.drawImage(t.bmp, 0, Math.round(t.y * f));
-  const out = await jpegOf(canvas, 0, 0, canvas.width, H, 1400);
+  const out = await jpegOf(canvas, 0, 0, canvas.width, H, maxW);
   out.pageHeight = info.sh;
   out.covered = Math.min(info.sh, last.y + info.ih);
   return out;
@@ -629,21 +695,39 @@ async function dispatch(method, p) {
     }
     case "tab.screenshot": {
       const tab = await guard(p.tabId);
-      const modes = [p.fullPage, p.ref, p.annotate].filter(Boolean).length;
-      if (modes > 1) throw new Error("Use only one of fullPage, ref and annotate.");
-      const r = p.fullPage ? await shotFull(tab) : p.ref ? await shotRef(tab, String(p.ref)) : p.annotate ? await shotAnnotated(tab) : await shotVisible(tab);
-      await addLog(method + (p.fullPage ? " (full page)" : p.ref ? " (element)" : p.annotate ? " (marked)" : ""), hostOf(tab.url));
+      const modes = [p.fullPage, p.ref, p.annotate, p.region].filter(Boolean).length;
+      if (modes > 1) throw new Error("Use only one of fullPage, ref, annotate and region.");
+      const maxW = Math.max(400, Math.min(2600, Number(p.maxWidth) || 1600));
+      const r = p.fullPage ? await shotFull(tab, maxW) : p.ref ? await shotRef(tab, String(p.ref)) : p.annotate ? await shotAnnotated(tab) : p.region ? await shotRegion(tab, p.region, p.zoom) : await shotVisible(tab, maxW);
+      await addLog(method + (p.fullPage ? " (full page)" : p.ref ? " (element)" : p.annotate ? " (marked)" : p.region ? " (region)" : ""), hostOf(tab.url));
       return r;
     }
     case "page.snapshot": {
       const tab = await guard(p.tabId);
-      const r = await takeSnapshot(tab);
+      const r = await takeSnapshot(tab, { maxEls: Math.min(Number(p.maxElements) || 0, 1000) || undefined, maxText: Math.min(Number(p.maxText) || 0, 40000) || undefined });
       await addLog(method, hostOf(tab.url));
       return r;
     }
     case "page.layout": {
       const tab = await guard(p.tabId);
-      const r = await inPage(tab.id, layoutFn, [90]);
+      let scopeRef = null;
+      if (p.ref) { const h = await resolveRef(tab.id, String(p.ref)); if (h.f !== 0) throw new Error("Layout of an element inside an iframe is not supported."); scopeRef = h.l; }
+      const r = await inPage(tab.id, layoutFn, [Math.min(Number(p.maxBlocks) || 90, 200), scopeRef]);
+      await addLog(method, hostOf(tab.url));
+      return r;
+    }
+    case "page.inspect": {
+      const tab = await guard(p.tabId);
+      let f = 0, l = null;
+      if (p.ref) ({ f, l } = await resolveRef(tab.id, String(p.ref)));
+      else if (!(Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))) throw new Error("Give a ref, or x and y (page coordinates).");
+      const r = await inPage(tab.id, inspectFn, [l, p.ref ? null : Number(p.x), p.ref ? null : Number(p.y)], f);
+      await addLog(method, hostOf(tab.url));
+      return r;
+    }
+    case "page.colors": {
+      const tab = await guard(p.tabId);
+      const r = await shotColors(tab, p);
       await addLog(method, hostOf(tab.url));
       return r;
     }
@@ -843,13 +927,13 @@ async function dispatch(method, p) {
 // ---------- functions that run INSIDE a page or frame (each must be self-contained) ----------
 // Every one of them gets the blocked list first and refuses to act in a blocked frame.
 
-function snapshotFn(deny) {
+function snapshotFn(deny, opts) {
   const host = location.hostname.toLowerCase();
   if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { skipped: "blocked" };
   if (!/^https?:$/.test(location.protocol)) return { skipped: "not-web" };
   const isTop = window === window.top;
   if (!isTop && (innerWidth < 24 || innerHeight < 24)) return { skipped: "tiny" };
-  const maxEls = isTop ? 250 : 60, maxText = isTop ? 6000 : 1500;
+  const maxEls = isTop ? (opts && opts.maxEls) || 250 : 60, maxText = isTop ? (opts && opts.maxText) || 6000 : 1500;
 
   const refMap = new Map();
   globalThis.__bbRefs = refMap; // refs live here, so the page's own markup is never touched and shadow DOM works
@@ -1229,17 +1313,34 @@ function clearMarksFn() {
   return { ok: true };
 }
 
-// ----- how the page looks: structure, positions, fonts and colours -----
-function layoutFn(deny, maxBlocks) {
+// ----- how the page looks: structure, positions, fonts, colours, spacing -----
+function layoutFn(deny, maxBlocks, scopeRef) {
   const host = location.hostname.toLowerCase();
   if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This page is on the blocked list." };
+  let scope = document.body;
+  if (scopeRef) {
+    scope = globalThis.__bbRefs && globalThis.__bbRefs.get(scopeRef);
+    if (!scope || !scope.isConnected) return { error: `Element ${scopeRef} was not found. Take a new snapshot first.` };
+  }
   const clean = (s, n = 60) => (s || "").replace(/\s+/g, " ").trim().slice(0, n);
+  // any CSS colour (rgb, hsl, oklch, color-mix...) -> #rrggbb, by letting the browser paint one pixel
+  const px = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const cache = new Map();
   const hex = (c) => {
-    const m = String(c).match(/rgba?\(([^)]+)\)/);
-    if (!m) return null;
-    const p = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number);
-    if ((p.length > 3 ? p[3] : 1) === 0) return null;
-    return "#" + p.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+    if (!c || c === "transparent") return null;
+    if (cache.has(c)) return cache.get(c);
+    let out = null;
+    const m = String(c).match(/^rgba?\(([^)]+)\)$/);
+    if (m) {
+      const p = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number);
+      if ((p.length > 3 ? p[3] : 1) >= 0.05) out = "#" + p.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+    } else {
+      px.clearRect(0, 0, 1, 1); px.fillStyle = "#000"; px.fillStyle = c; px.fillRect(0, 0, 1, 1);
+      const d = px.getImageData(0, 0, 1, 1).data;
+      if (d[3] >= 13) out = "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("");
+    }
+    cache.set(c, out);
+    return out;
   };
   const vis = (el) => {
     const r = el.getBoundingClientRect();
@@ -1247,122 +1348,252 @@ function layoutFn(deny, maxBlocks) {
     const cs = getComputedStyle(el);
     return !(cs.visibility === "hidden" || cs.display === "none" || parseFloat(cs.opacity) === 0);
   };
-  const rect = (el) => { const r = el.getBoundingClientRect(); return [Math.round(r.left + scrollX), Math.round(r.top + scrollY), Math.round(r.width), Math.round(r.height)]; };
+  const rectOf = (el) => { const r = el.getBoundingClientRect(); return [Math.round(r.left + scrollX), Math.round(r.top + scrollY), Math.round(r.width), Math.round(r.height)]; };
+  const fam = (cs) => cs.fontFamily.split(",")[0].replace(/["']/g, "").trim();
+  const px0 = (v) => Math.round(parseFloat(v) || 0);
+  const vw = innerWidth, vh = innerHeight, vArea = vw * vh;
   const LAND = /^(header|nav|main|aside|footer|section|article|form|dialog|table|ul|ol|figure|details)$/;
   const LROLE = /^(banner|navigation|main|complementary|contentinfo|dialog|alertdialog|search|region|form|tablist|list|table|grid|toolbar|menu)$/;
-  let count = 0;
+  const spacing = new Map();
+  const tally = (m, k, w = 1) => { if (k) m.set(k, (m.get(k) || 0) + w); };
 
-  function build(parent, depth, hops) {
-    const kids = [];
-    if (depth > 6 || hops > 40) return kids;
-    const tp = parent.tagName ? parent.tagName.toLowerCase() : "";
-    let kidsOf = (parent.shadowRoot || parent).children;
-    if (tp === "slot") { const a = parent.assignedElements({ flatten: true }); kidsOf = a.length ? a : parent.children; }
-    for (const ch of kidsOf) {
-      if (count >= maxBlocks) break;
+  // the children of an element that are worth listing; plain wrappers are looked through
+  function candidates(el, parentRect, hops, out) {
+    const tp = el.tagName ? el.tagName.toLowerCase() : "";
+    let list = (el.shadowRoot || el).children;
+    if (tp === "slot") { const a = el.assignedElements({ flatten: true }); list = a.length ? a : el.children; }
+    for (const ch of list) {
       const tag = ch.tagName.toLowerCase();
-      if (tag === "slot") { kids.push(...build(ch, depth, hops + 1)); continue; }
       if (/^(script|style|link|meta|noscript|svg|path|br|template)$/.test(tag)) continue;
-      if (!vis(ch)) continue;
+      if (tag === "slot") { if (hops < 30) candidates(ch, parentRect, hops + 1, out); continue; }
       const cs = getComputedStyle(ch);
+      if (cs.display === "contents") { if (hops < 30) candidates(ch, parentRect, hops + 1, out); continue; }
+      if (!vis(ch)) continue;
       const r = ch.getBoundingClientRect();
+      const area = r.width * r.height;
       const role = ch.getAttribute("role") || "";
       const bg = hex(cs.backgroundColor);
       const boxed = !!bg || (parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== "none") || cs.boxShadow !== "none";
       const flexgrid = /flex|grid/.test(cs.display);
       const pinned = cs.position === "fixed" || cs.position === "sticky";
-      const big = r.width >= 80 && r.height >= 32;
       const semantic = (LAND.test(tag) || LROLE.test(role)) && r.width >= 40 && r.height >= 12;
-      const keep = semantic || (big && (pinned || (flexgrid && ch.children.length >= 2) || (boxed && ch.children.length >= 1 && r.height >= 40)));
-      if (!keep) { kids.push(...build(ch, depth, hops + 1)); continue; }
+      const same = parentRect && Math.abs(r.width - parentRect[2]) <= 3 && Math.abs(r.height - parentRect[3]) <= 3;
+      const meaningful = semantic || (r.width >= 24 && r.height >= 12 && (pinned || (!same && (area >= 0.025 * vArea || (boxed && area >= 3000) || (flexgrid && ch.children.length >= 2 && area >= 6000)))));
+      if (meaningful) out.push({ ch, cs, r, area, bg, pinned, semantic });
+      else if (hops < 30 && ch.children.length) candidates(ch, parentRect, hops + 1, out);
+    }
+  }
+
+  const rootRect = rectOf(scope);
+  const tree = { kids: [], el: scope, rect: rootRect, depth: 0 };
+  const queue = [tree];
+  let count = 0;
+  while (queue.length && count < maxBlocks) {
+    const cur = queue.shift();
+    if (cur.depth >= 5) continue;
+    const found = [];
+    candidates(cur.el, cur.rect, 0, found);
+    found.sort((a, b) => (b.semantic - a.semantic) || (b.pinned - a.pinned) || (b.area - a.area));
+    for (const c of found.slice(0, 14)) {
+      if (count >= maxBlocks) break;
       count++;
+      const { ch, cs } = c;
       let how = "block";
       if (cs.display.includes("grid")) { const cols = cs.gridTemplateColumns.split(" ").filter((x) => x && x !== "none").length; how = `grid${cols ? " " + cols + " columns" : ""}`; }
       else if (cs.display.includes("flex")) how = "flex " + (cs.flexDirection.startsWith("column") ? "column" : "row") + (cs.flexWrap !== "nowrap" ? " wrap" : "");
       const head = ch.querySelector("h1,h2,h3,h4,h5,h6");
       const id = ch.id ? "#" + ch.id.slice(0, 24) : "";
-      const cls = typeof ch.className === "string" && ch.className.trim() ? "." + ch.className.trim().split(/\s+/).slice(0, 2).map((c) => c.slice(0, 24)).join(".") : "";
+      const cls = typeof ch.className === "string" && ch.className.trim() ? "." + ch.className.trim().split(/\s+/).slice(0, 2).map((x) => x.slice(0, 24)).join(".") : "";
+      const pad = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map(px0);
+      const gap = /flex|grid/.test(cs.display) ? px0(cs.rowGap) || px0(cs.columnGap) : 0;
+      for (const v of [...pad, gap]) if (v > 0) tally(spacing, v);
       const node = {
-        tag: tag + id + cls, role: role || undefined, rect: rect(ch), how,
+        tag: ch.tagName.toLowerCase() + id + cls, role: ch.getAttribute("role") || undefined, rect: rectOf(ch), how,
         label: clean(ch.getAttribute("aria-label")) || (head ? clean(head.innerText) : "") || clean(ch.innerText, 40),
-        pinned: pinned ? cs.position : undefined, bg: bg || undefined,
+        pinned: c.pinned ? cs.position : undefined, bg: c.bg || undefined,
+        pad: pad.some((v) => v) ? (pad.every((v) => v === pad[0]) ? String(pad[0]) : pad.join(" ")) : undefined,
+        gap: gap || undefined, radius: px0(cs.borderTopLeftRadius) || undefined, shadow: cs.boxShadow !== "none" ? true : undefined,
         links: ch.querySelectorAll("a[href]").length, buttons: ch.querySelectorAll("button,[role=button],input[type=submit]").length,
         fields: ch.querySelectorAll("input:not([type=hidden]),select,textarea").length, images: ch.querySelectorAll("img,picture,video,canvas").length,
-        kids: [],
+        kids: [], el: ch, depth: cur.depth + 1,
       };
-      node.kids = build(ch, depth + 1, 0);
-      kids.push(node);
+      cur.kids.push(node);
+      queue.push(node);
     }
     // reading order = how a person scans it: top to bottom, left to right
-    kids.sort((a, b) => (Math.abs(a.rect[1] - b.rect[1]) < 12 ? a.rect[0] - b.rect[0] : a.rect[1] - b.rect[1]));
-    return kids;
+    cur.kids.sort((a, b) => (Math.abs(a.rect[1] - b.rect[1]) < 12 ? a.rect[0] - b.rect[0] : a.rect[1] - b.rect[1]));
   }
-  const blocks = build(document.body, 0, 0);
+  const strip = (n) => { delete n.el; delete n.depth; n.kids.forEach(strip); return n; };
+  const blocks = tree.kids.map(strip);
 
   const headings = [];
-  for (const h of document.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading]")) {
+  for (const h of scope.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading]")) {
     if (headings.length >= 40) break;
     if (!vis(h)) continue;
     const cs = getComputedStyle(h);
-    headings.push({ level: Number(h.tagName[1]) || Number(h.getAttribute("aria-level")) || 2, text: clean(h.innerText, 80), rect: rect(h), size: cs.fontSize, weight: cs.fontWeight, color: hex(cs.color), font: cs.fontFamily.split(",")[0].replace(/["']/g, "").trim() });
+    headings.push({ level: Number(h.tagName[1]) || Number(h.getAttribute("aria-level")) || 2, text: clean(h.innerText, 80), rect: rectOf(h), size: cs.fontSize, weight: cs.fontWeight, color: hex(cs.color), font: fam(cs) });
   }
   const images = [];
-  for (const im of document.querySelectorAll("img,video,canvas,svg")) {
+  for (const im of scope.querySelectorAll("img,video,canvas,svg")) {
     if (images.length >= 30) break;
     const r = im.getBoundingClientRect();
     const isSvg = im.tagName.toLowerCase() === "svg";
     if (r.width < (isSvg ? 48 : 24) || r.height < (isSvg ? 48 : 24) || !vis(im)) continue;
     let src = "";
     try { const u = new URL(im.currentSrc || im.src || "", location.href); src = u.protocol === "data:" ? "data:" : u.host + u.pathname.slice(0, 40); } catch { /* ignore */ }
-    images.push({ kind: im.tagName.toLowerCase(), rect: rect(im), alt: clean(im.getAttribute("alt") || im.getAttribute("aria-label"), 60), src });
+    images.push({ kind: im.tagName.toLowerCase(), rect: rectOf(im), alt: clean(im.getAttribute("alt") || im.getAttribute("aria-label"), 60), src });
   }
   const frames = [];
-  for (const f of document.querySelectorAll("iframe")) {
+  for (const f of scope.querySelectorAll("iframe")) {
     if (frames.length >= 10 || !vis(f)) continue;
     let src = "";
     try { const u = new URL(f.src, location.href); src = u.host + u.pathname.slice(0, 40); } catch { /* ignore */ }
-    frames.push({ rect: rect(f), src });
+    frames.push({ rect: rectOf(f), src });
   }
 
-  // fonts, sizes, colours: counted by how much text uses them (or how much area, for backgrounds)
-  const add = (m, k, w) => { if (k) m.set(k, (m.get(k) || 0) + w); };
-  const fonts = new Map(), sizes = new Map(), colors = new Map(), bgs = new Map(), radii = new Map(), accents = new Map();
+  // text styles, colours, radii, shadows: counted by how much text or how many elements use them
+  const fonts = new Map(), sizes = new Map(), weights = new Map(), colors = new Map(), radii = new Map(), accents = new Map(), shadows = new Map(), borders = new Map();
+  const styles = new Map();
   const grey = (h) => { const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)); return Math.max(...v) - Math.min(...v) < 24; };
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
   let seen = 0;
   while (walker.nextNode() && seen < 2500) {
     const el = walker.currentNode;
     if (!vis(el)) continue;
     seen++;
     const cs = getComputedStyle(el);
-    let len = 0;
-    for (const nd of el.childNodes) if (nd.nodeType === 3) len += nd.nodeValue.trim().length;
-    if (len > 0) { add(fonts, cs.fontFamily.split(",")[0].replace(/["']/g, "").trim(), len); add(sizes, cs.fontSize, len); add(colors, hex(cs.color), len); }
+    let len = 0, sample = "";
+    for (const nd of el.childNodes) if (nd.nodeType === 3) { const t = nd.nodeValue.trim(); len += t.length; if (!sample) sample = t; }
+    if (len > 0) {
+      const col = hex(cs.color);
+      tally(fonts, fam(cs), len); tally(sizes, cs.fontSize, len); tally(weights, cs.fontWeight, len); tally(colors, col, len);
+      const key = [fam(cs), cs.fontSize, cs.fontWeight, cs.lineHeight, col, cs.letterSpacing === "normal" ? "" : cs.letterSpacing].join("|");
+      const cur = styles.get(key) || { font: fam(cs), size: cs.fontSize, weight: cs.fontWeight, lineHeight: cs.lineHeight, color: col, letterSpacing: cs.letterSpacing === "normal" ? "" : cs.letterSpacing, len: 0, sample: clean(sample, 36) };
+      cur.len += len; styles.set(key, cur);
+    }
     const bg = hex(cs.backgroundColor);
-    const r = el.getBoundingClientRect();
-    if (bg) add(bgs, bg, Math.min(r.width, innerWidth * 3) * Math.min(r.height, innerHeight * 6));
-    if (bg && parseFloat(cs.borderTopLeftRadius) > 0) add(radii, cs.borderTopLeftRadius, 1);
+    const bw = parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== "none";
+    if ((bg || bw) && parseFloat(cs.borderTopLeftRadius) > 0) tally(radii, cs.borderTopLeftRadius);
+    if (cs.boxShadow !== "none") tally(shadows, cs.boxShadow.replace(/rgba?\([^)]*\)/g, (c) => hex(c) || c).slice(0, 90));
+    if (bw) tally(borders, `${px0(cs.borderTopWidth)}px ${cs.borderTopStyle} ${hex(cs.borderTopColor) || ""}`);
     if (/^(a|button)$/.test(el.tagName.toLowerCase()) || el.getAttribute("role") === "button") {
-      for (const c of [bg, hex(cs.color)]) if (c && !grey(c)) add(accents, c, 1);
+      for (const c of [bg, hex(cs.color)]) if (c && !grey(c)) tally(accents, c);
     }
   }
   const top = (m, n) => { const tot = [...m.values()].reduce((a, b) => a + b, 0) || 1; return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => ({ value: k, share: Math.round((v / tot) * 100) })); };
-  const htmlBg = hex(getComputedStyle(document.documentElement).backgroundColor), bodyBg = hex(getComputedStyle(document.body).backgroundColor);
+
+  // what is really visible: sample a grid of points and find the background that paints each one
+  const deep = (x, y) => { let e = document.elementFromPoint(x, y); while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(x, y); if (!i || i === e) break; e = i; } return e; };
+  const bgSeen = new Map(), media = new Map();
+  let samples = 0;
+  for (let gy = 0; gy < 10; gy++) for (let gx = 0; gx < 16; gx++) {
+    const e = deep((gx + 0.5) * vw / 16, (gy + 0.5) * vh / 10);
+    if (!e) continue;
+    samples++;
+    const kind = e.tagName.toLowerCase();
+    if (/^(canvas|video|img|picture|svg)$/.test(kind)) { tally(media, kind); continue; }
+    let c = null, image = false;
+    for (let n = e; n && n.nodeType === 1; n = n.parentElement || (n.getRootNode() && n.getRootNode().host)) {
+      const s = getComputedStyle(n);
+      c = hex(s.backgroundColor);
+      if (s.backgroundImage !== "none") image = true;
+      if (c || image) break;
+    }
+    tally(bgSeen, image && !c ? "(image or gradient)" : c || "#ffffff (browser default)");
+  }
+  const pct = (m) => [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({ value: k, share: Math.round((v / Math.max(1, samples)) * 100) }));
   const bcs = getComputedStyle(document.body);
+  const visibleBg = pct(bgSeen);
+  const styleList = [...styles.values()].sort((a, b) => b.len - a.len).slice(0, 10);
   return {
-    url: location.href, title: document.title,
+    url: location.href, title: document.title, scope: scopeRef || null,
     viewport: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio },
     page: { w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight },
     scroll: { x: Math.round(scrollX), y: Math.round(scrollY) },
     blocks, headings, images, frames,
     design: {
-      pageBackground: bodyBg || htmlBg || "#ffffff",
-      bodyText: { font: bcs.fontFamily.split(",")[0].replace(/["']/g, "").trim(), size: bcs.fontSize, lineHeight: bcs.lineHeight, color: hex(bcs.color) },
-      fonts: top(fonts, 4), sizes: top(sizes, 7), textColors: top(colors, 5), backgrounds: top(bgs, 5), accents: top(accents, 4), radii: top(radii, 4),
+      pageBackground: (visibleBg[0] && visibleBg[0].value) || "#ffffff",
+      visibleBackgrounds: visibleBg.slice(0, 5),
+      media: pct(media),
+      bodyText: { font: fam(bcs), size: bcs.fontSize, lineHeight: bcs.lineHeight, color: hex(bcs.color) },
+      fonts: top(fonts, 4), sizes: top(sizes, 7), weights: top(weights, 4), textColors: top(colors, 6),
+      textStyles: styleList, accents: top(accents, 4), radii: top(radii, 4), shadows: top(shadows, 3), borders: top(borders, 4),
+      spacing: top(spacing, 8),
       darkScheme: matchMedia("(prefers-color-scheme: dark)").matches,
     },
     truncated: count >= maxBlocks,
   };
+}
+
+// every style of ONE element that a designer needs, by ref or by page position
+function inspectFn(deny, ref, px, py) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
+  let el;
+  if (ref) {
+    el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+    if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  } else {
+    const x = px - scrollX, y = py - scrollY;
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return { error: "That position is not in the visible part of the page. Scroll there first (browser_scroll) or use a ref." };
+    el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) { const i = el.shadowRoot.elementFromPoint(x, y); if (!i || i === el) break; el = i; }
+    if (!el) return { error: "Nothing at that position." };
+  }
+  const cv = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const cache = new Map();
+  const hex = (c) => {
+    if (!c || c === "transparent") return null;
+    if (cache.has(c)) return cache.get(c);
+    cv.clearRect(0, 0, 1, 1); cv.fillStyle = "#000"; cv.fillStyle = c; cv.fillRect(0, 0, 1, 1);
+    const d = cv.getImageData(0, 0, 1, 1).data;
+    const out = d[3] < 13 ? null : "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("") + (d[3] < 255 ? ` @${Math.round((d[3] / 255) * 100)}%` : "");
+    cache.set(c, out);
+    return out;
+  };
+  const rc = (e) => { const r = e.getBoundingClientRect(); return [Math.round(r.left + scrollX), Math.round(r.top + scrollY), Math.round(r.width * 10) / 10, Math.round(r.height * 10) / 10]; };
+  const clean = (s, n = 80) => (s || "").replace(/\s+/g, " ").trim().slice(0, n);
+  const sides = (cs, p, suf = "") => [cs[p + "Top" + suf], cs[p + "Right" + suf], cs[p + "Bottom" + suf], cs[p + "Left" + suf]].map((v) => Math.round((parseFloat(v) || 0) * 10) / 10);
+  const describe = (e) => {
+    const cs = getComputedStyle(e);
+    const o = { tag: e.tagName.toLowerCase() + (e.id ? "#" + e.id.slice(0, 24) : "") + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), rect: rc(e) };
+    o.display = cs.display + (cs.position !== "static" ? `, ${cs.position}` : "");
+    if (/flex/.test(cs.display)) o.flex = `${cs.flexDirection}${cs.flexWrap !== "nowrap" ? " " + cs.flexWrap : ""}, align ${cs.alignItems}, justify ${cs.justifyContent}, gap ${cs.rowGap}/${cs.columnGap}`;
+    if (/grid/.test(cs.display)) o.grid = `columns ${cs.gridTemplateColumns}, rows ${cs.gridTemplateRows}, gap ${cs.rowGap}/${cs.columnGap}`;
+    return { o, cs };
+  };
+  const { o: me, cs } = describe(el);
+  me.text = clean(el.innerText, 100);
+  me.font = { family: cs.fontFamily.slice(0, 80), size: cs.fontSize, weight: cs.fontWeight, style: cs.fontStyle, lineHeight: cs.lineHeight, letterSpacing: cs.letterSpacing, align: cs.textAlign, transform: cs.textTransform, decoration: cs.textDecorationLine, color: hex(cs.color) };
+  me.background = { color: hex(cs.backgroundColor), image: cs.backgroundImage !== "none" ? cs.backgroundImage.slice(0, 120) : null };
+  me.border = parseFloat(cs.borderTopWidth) || parseFloat(cs.borderRightWidth) || parseFloat(cs.borderBottomWidth) || parseFloat(cs.borderLeftWidth)
+    ? { width: sides(cs, "border", "Width"), style: cs.borderTopStyle, color: hex(cs.borderTopColor) } : null;
+  me.radius = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"].map((k) => cs[k]);
+  me.padding = sides(cs, "padding");
+  me.margin = sides(cs, "margin");
+  me.shadow = cs.boxShadow !== "none" ? cs.boxShadow.replace(/rgba?\([^)]*\)/g, (c) => hex(c) || c).slice(0, 160) : null;
+  me.opacity = Number(cs.opacity) !== 1 ? Number(cs.opacity) : null;
+  me.overflow = cs.overflow !== "visible" ? cs.overflow : null;
+  me.zIndex = cs.zIndex !== "auto" ? cs.zIndex : null;
+  me.transform = cs.transform !== "none" ? cs.transform.slice(0, 80) : null;
+  me.filter = cs.filter !== "none" ? cs.filter.slice(0, 80) : (cs.backdropFilter && cs.backdropFilter !== "none" ? "backdrop " + cs.backdropFilter.slice(0, 80) : null);
+  // spacing between this element's visible children, measured on screen
+  const kids = Array.from(el.children).filter((k) => { const r = k.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(k).display !== "none"; }).slice(0, 12);
+  me.children = kids.length;
+  if (kids.length > 1) {
+    const rs = kids.map((k) => k.getBoundingClientRect());
+    const vert = rs.every((r, i) => i === 0 || r.top >= rs[i - 1].bottom - 1);
+    me.childGaps = rs.slice(1).map((r, i) => Math.round((vert ? r.top - rs[i].bottom : r.left - rs[i].right) * 10) / 10);
+    me.childDirection = vert ? "stacked" : "side by side";
+  }
+  const parents = [];
+  for (let p = el.parentElement, n = 0; p && p !== document.documentElement && n < 3; p = p.parentElement, n++) {
+    const { o, cs: pc } = describe(p);
+    o.background = hex(pc.backgroundColor); o.padding = sides(pc, "padding");
+    parents.push(o);
+  }
+  me.parents = parents;
+  return me;
 }
 
 // ---------- messages from the popup (our own pages only) ----------

@@ -76,13 +76,17 @@ Open the popup, **Powers**. Each one is a switch you turn on only if you need it
 
 Uploads and downloads always ask, whatever you chose.
 
-## Seeing a page like a person
+## Seeing a page like a person, and reading a design precisely
 
-Claude gets three ways to look at a page:
+Claude works from the whole to the detail:
 
-- `browser_screenshot`: the visible part, or `fullPage` (the whole page, top to bottom), or one element (`ref`), or `annotate` (red numbered boxes on every clickable thing, matching the refs, so what it sees and what it clicks are the same).
-- `browser_layout`: how the page is built: blocks in reading order with position and size, columns and rows, fixed bars and pop-ups, headings and their size, images, and a design summary (fonts, text sizes, colours, accents, corner radii).
-- `browser_snapshot`: the elements and text, grouped by page area (header, nav, main, aside, footer, dialog) with their position. Elements inside iframes are included.
+1. **The overall picture.** `browser_screenshot` (visible part, `fullPage`, or `annotate` for numbered boxes matching the refs) and `browser_layout`: the blocks of the page in reading order with position and size, columns and rows, padding, gaps, corner radius, shadow and colour of each block, fixed bars and pop-ups, headings, images, and a design summary: what is really painted on screen (sampled, so a dark app is reported as dark), fonts, sizes, weights, text colours, accent colours, radii, shadows, borders, the spacing values in use, and the most used **text styles** (font, size, line height, weight, colour, with an example). `ref` limits it to one part.
+2. **The detail.** `browser_screenshot` with `region` (a rectangle in page coordinates) gives that part at the screen's own pixels, lossless, and `zoom` enlarges it (1 to 4) so small text and fine details can be read. `maxWidth` keeps more detail in the other pictures.
+3. **The exact values.** `browser_inspect` (by ref, or by position) returns everything a designer needs for one element as the browser computed it: font, colours, background, border, radii, padding, margin, shadow, flex/grid, the measured gaps between its children and its three parent boxes. `browser_colors` returns the exact colour of pixels and the palette of a region.
+
+Numbers from the page's own structure (`layout`, `inspect`) are exact. What Claude only sees in a picture is an estimate. Where a page draws on a canvas, an image or a video (Figma's canvas, a map, a photo), the page has no structure to read: `browser_colors` still gives exact colours, and screenshots with `region` and `zoom` show the details. In Figma, select a layer and read its values (size, fill, font) from the properties panel with `browser_snapshot` (raise `maxText`).
+
+`browser_snapshot` also lists elements with their position and page area (header, nav, main, aside, footer, dialog), including inside iframes and open shadow roots.
 
 ## What Claude can do
 
@@ -90,7 +94,9 @@ Claude gets three ways to look at a page:
 |---|---|
 | `browser_tabs` | List the tabs you shared |
 | `browser_snapshot` | Read a tab: title, address, interactive elements with refs (`e12`, iframes included), position and page area of each, visible text |
-| `browser_layout` | Structure, positions, headings, images, fonts and colours of the page |
+| `browser_layout` | Structure in reading order with position, size, padding, gap, radius, shadow and colour; headings; images; design summary and text styles |
+| `browser_inspect` | Every computed style of one element (by ref or position) |
+| `browser_colors` | Exact colours of pixels and palette of a region, as painted (works on canvas) |
 | `browser_click` | Click an element by ref (`real` = a real mouse click) |
 | `browser_type` | Type into a field or choose an option (never passwords or card numbers; `real` = real keyboard) |
 | `browser_press_key` | Enter, Escape, Tab, arrows, PageDown... (`real` also accepts Ctrl+A, Shift+Tab...) |
@@ -100,7 +106,7 @@ Claude gets three ways to look at a page:
 | `browser_upload` | Attach a file to a file input, after you approve it (Uploads power) |
 | `browser_mouse` | Real click, double click, right click, hover, drag at page coordinates (Real input power) |
 | `browser_console`, `browser_network` | Console messages and requests of a tab (Console and network power) |
-| `browser_screenshot` | A picture of the tab: visible part, full page, one element, or with numbered marks |
+| `browser_screenshot` | A picture of the tab: visible part, full page, one element, a zoomable region at full resolution, or with numbered marks |
 | `browser_navigate` | Go to an http(s) address (not on the blocked list) |
 | `browser_history` | Back and forward |
 | `browser_wait` | Wait for a time or for some text |
