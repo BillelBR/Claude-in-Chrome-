@@ -35,7 +35,8 @@ You need Chrome 116 or newer and Node.js 18 or newer. No `npm install`, no build
      ```json
      { "mcpServers": { "browser-bridge": { "command": "node", "args": ["/full/path/to/browser-bridge/server/browser-bridge-server.mjs"] } } }
      ```
-4. **Pair once.** Run `node /full/path/to/browser-bridge/server/browser-bridge-server.mjs token`. In the extension popup open *Pair with the server*, paste the port and token, press *Save and connect*, and switch on *Allow Claude to connect*.
+4. **Pair once.** Run `node /full/path/to/browser-bridge/server/browser-bridge-server.mjs token --copy`. That puts one line (`bb1:17615:…`) on your clipboard. In the extension popup open *Pair with the server*, paste it in *Pairing string*, press *Save and connect*, and switch on *Allow Claude to connect*.
+   The token is 256 random bits from your operating system's secure generator, made on first run and kept in `~/.browser-bridge/config.json`. It cannot be guessed. Five wrong tokens in a minute lock the server's door for a minute. `token --new` makes a new one (pair again after restarting Claude).
 5. **Use it.** Open the page you want, click the extension icon, press **Share this tab**, then ask Claude, for example: *"Look at the tab I shared and tell me what the form asks for."*
 
 Tip: for extra safety pin the server to your extension. Copy the extension ID from `chrome://extensions` and add `--extension-id <id>` to the server arguments.

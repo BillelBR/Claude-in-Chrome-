@@ -49,3 +49,6 @@ button.wide{width:100%}
 summary small{font-weight:400;color:var(--mut)}
 label.field{color:var(--fg);font-size:13px}
 select{display:block;width:100%;margin-top:4px;padding:7px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:13px system-ui,sans-serif}
+details.inner{border-top:0;padding:4px 0}
+details.inner summary{font-weight:400;color:var(--mut);font-size:12px}
+input[type=password]::placeholder{color:var(--mut)}

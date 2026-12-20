@@ -13,24 +13,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
 import { formatSnapshot, formatLayout, formatConsole, formatNetwork, formatDownloads } from "./format.js";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const log = (...a) => console.error("[browser-bridge]", ...a); // stdout belongs to MCP
 
 // ---------- config ----------
 const HOME = process.env.BROWSER_BRIDGE_HOME || path.join(os.homedir(), ".browser-bridge");
 const CONFIG = path.join(HOME, "config.json");
 
+// 256 random bits from the operating system's secure generator: not guessable, not derived from anything.
+const newToken = () => crypto.randomBytes(32).toString("base64url");
+
 function loadConfig() {
   let cfg = {};
   try { cfg = JSON.parse(fs.readFileSync(CONFIG, "utf8")); } catch { /* first run */ }
   let changed = false;
-  if (typeof cfg.token !== "string" || cfg.token.length < 24) { cfg.token = crypto.randomBytes(24).toString("base64url"); changed = true; }
+  if (typeof cfg.token !== "string" || cfg.token.length < 24) { cfg.token = newToken(); changed = true; }
   if (!Number.isInteger(cfg.port)) { cfg.port = 17615; changed = true; }
   if (changed) {
     fs.mkdirSync(HOME, { recursive: true });
@@ -46,7 +50,20 @@ const PORT = Number(flag("--port") || process.env.BROWSER_BRIDGE_PORT || config.
 const ALLOWED_EXTENSION_ID = flag("--extension-id") || process.env.BROWSER_BRIDGE_EXTENSION_ID || "";
 
 if (args[0] === "token") {
-  console.log(`Port:  ${PORT}\nToken: ${config.token}\n\nPaste both into the Browser Bridge popup (Pair section).`);
+  if (args.includes("--new")) {
+    config.token = newToken();
+    fs.mkdirSync(HOME, { recursive: true });
+    fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2), { mode: 0o600 });
+    console.log("A new token was made. The old one no longer works once Claude is restarted. Pair the extension again.\n");
+  }
+  const pairing = `bb1:${PORT}:${config.token}`;
+  if (args.includes("--copy")) {
+    const cmd = process.platform === "win32" ? ["clip", []] : process.platform === "darwin" ? ["pbcopy", []] : ["xclip", ["-selection", "clipboard"]];
+    const r = spawnSync(cmd[0], cmd[1], { input: pairing });
+    console.log(r.status === 0 ? "The pairing string is on your clipboard. Paste it in the Browser Bridge popup, under Pair with the server.\n(It is a secret: do not share it.)" : "Could not use the clipboard. Copy the pairing string below.");
+    if (r.status === 0) process.exit(0);
+  }
+  console.log(`Pairing string (paste this one line into the popup):\n${pairing}\n\nOr separately:  Port ${PORT}   Token ${config.token}\n\nIt is a secret. Anyone who has it and runs a Chrome extension on this computer could connect.\nA new one: browser-bridge-server token --new   |   Straight to the clipboard: token --copy`);
   process.exit(0);
 }
 if (args[0] === "--help" || args[0] === "-h") {
@@ -80,8 +97,13 @@ wss.on("error", (e) => {
   process.exit(1);
 });
 
+// five wrong tokens in a minute close the door for a minute
+const misses = [];
+let lockedUntil = 0;
+
 wss.on("connection", (ws) => {
   let authed = false;
+  if (Date.now() < lockedUntil) { ws.close(4029, "too many wrong tokens, wait a minute"); return; }
   const timer = setTimeout(() => { if (!authed) ws.close(4001, "no hello"); }, 3000);
 
   ws.on("message", (raw) => {
@@ -96,6 +118,10 @@ wss.on("connection", (ws) => {
         log("extension connected");
       } else {
         log("bad token, closing");
+        const now = Date.now();
+        misses.push(now);
+        while (misses.length && now - misses[0] > 60000) misses.shift();
+        if (misses.length >= 5) { lockedUntil = now + 60000; misses.length = 0; log("too many wrong tokens: refusing every connection for a minute"); }
         ws.close(4003, "bad token");
       }
       return;

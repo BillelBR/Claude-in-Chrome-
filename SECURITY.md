@@ -10,7 +10,7 @@ When you share a tab, you let an AI agent read that page and act in it **as you*
 |---|---|
 | Another website talks to the local server | The server listens on `127.0.0.1` only and refuses any connection whose `Origin` is not `chrome-extension://...`. Browsers set `Origin` themselves, so a web page cannot fake it. With `--extension-id` only your extension is accepted. |
 | Another program on the network | Not reachable: loopback only. |
-| Someone guesses the connection | A 192-bit random token is required (compared in constant time). The server closes a connection that does not send it within 3 seconds. |
+| Someone guesses the connection | A 256-bit random token from the OS secure generator is required (compared in constant time). The server closes a connection that does not send it within 3 seconds, and refuses all connections for a minute after five wrong tokens. `token --new` rotates it. |
 | Claude acts on tabs you did not choose | Every command is checked against the list of shared tabs. The list lives in memory (`storage.session`) and is cleared when Chrome closes. |
 | Claude goes to a sensitive site | Blocked-site list (built-in groups you can switch off one by one, plus your own sites), checked before and after each navigation and at every command, and inside every iframe. A shared tab that reaches a blocked site is un-shared; a blocked iframe is skipped. |
 | Claude types a password or card number | Refused by the extension (password fields and card fields: `autocomplete=cc-*`, names like card number, cvc, iban). Their values are never returned. Payment iframes (Stripe, PayPal, Google Pay) are blocked by default. The card-field detection is a best-effort pattern match. |

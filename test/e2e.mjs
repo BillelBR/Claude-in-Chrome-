@@ -470,6 +470,14 @@ try {
   await pop3.selectOption("#confirmMode", "all");
   await pop3.waitForTimeout(300);
   check("the confirmation setting is saved", (await sw.evaluate(async () => (await chrome.storage.local.get("confirmMode")).confirmMode)) === "all");
+  await pop3.locator("#pairBox > summary").click();
+  await pop3.fill("#pairString", "bb1:notaport:xx");
+  await pop3.click("#savePair");
+  check("a wrong pairing string is explained and not saved", /not a pairing string/.test(await pop3.textContent("#pairNote")) && (await sw.evaluate(async () => (await chrome.storage.local.get("token")).token)) === cfg.token);
+  await pop3.fill("#pairString", `bb1:${PORT}:${cfg.token}`);
+  await pop3.click("#savePair");
+  await pop3.waitForTimeout(500);
+  check("a pairing string sets port and token in one paste", (await sw.evaluate(async () => (await chrome.storage.local.get(["port", "token"])))).token === cfg.token && /Saved/.test(await pop3.textContent("#pairNote")));
   await pop3.screenshot({ path: path.join(root, "test", "popup-powers.png") });
   await pop3.close();
   await setBridge({ powers: {}, confirmMode: "off" });

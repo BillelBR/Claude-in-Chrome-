@@ -155,12 +155,18 @@ $("share").addEventListener("click", async () => {
 });
 $("stopAll").addEventListener("click", async () => { await send({ cmd: "unshareAll" }); render(); });
 $("savePair").addEventListener("click", async () => {
-  const port = Number($("port").value);
-  const token = $("token").value.trim();
+  let port, token;
+  const ps = $("pairString").value.trim();
+  if (ps) {
+    const m = ps.match(/^bb1:(\d{4,5}):([A-Za-z0-9_-]{24,})$/);
+    if (!m) { $("pairNote").textContent = "That is not a pairing string. It looks like bb1:17615:… Run the server with: token --copy"; return; }
+    port = Number(m[1]); token = m[2];
+  } else { port = Number($("port").value); token = $("token").value.trim(); }
   if (!Number.isInteger(port) || port < 1024 || port > 65535) { $("pairNote").textContent = "The port must be a number between 1024 and 65535."; return; }
-  if (token.length < 16) { $("pairNote").textContent = "The token looks too short. Copy it again."; return; }
+  if (token.length < 24) { $("pairNote").textContent = "The token looks too short. Copy it again, or use the pairing string."; return; }
   await chrome.storage.local.set({ port, token });
-  $("pairNote").textContent = "Saved.";
+  $("pairString").value = "";
+  $("pairNote").textContent = "Saved. Connecting…";
 });
 // "https://www.Example.com/path" -> "www.example.com"; keeps a leading "*."
 function cleanSite(raw) {

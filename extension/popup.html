@@ -32,9 +32,12 @@
 
 <details id="pairBox">
   <summary>Pair with the server</summary>
-  <p class="note">Run <code>node server/src/index.js token</code> and copy the port and token here. Once.</p>
-  <label>Port <input id="port" type="number" min="1024" max="65535"></label>
-  <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <p class="note">Run the server file once with the word <code>token</code> and <code>--copy</code>, for example <code>node …/browser-bridge-server.mjs token --copy</code>. That puts one line on your clipboard. Paste it here.</p>
+  <label>Pairing string <input id="pairString" type="password" autocomplete="off" spellcheck="false" placeholder="bb1:17615:…"></label>
+  <details class="inner"><summary>Or enter port and token separately</summary>
+    <label>Port <input id="port" type="number" min="1024" max="65535"></label>
+    <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  </details>
   <button id="savePair" type="button">Save and connect</button>
   <p id="pairNote" class="note"></p>
 </details>
