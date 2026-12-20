@@ -1,0 +1,23 @@
+{
+  "name": "browser-bridge-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP server for Browser Bridge for Claude: lets Claude Code or Claude Desktop work in the Chrome tabs you choose to share.",
+  "type": "module",
+  "bin": {
+    "browser-bridge-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "scripts": {
+    "start": "node src/index.js",
+    "token": "node src/index.js token"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  }
+}

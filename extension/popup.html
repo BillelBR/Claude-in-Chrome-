@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser Bridge for Claude</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>Browser Bridge</h1>
+    <p class="sub">for Claude Code and Claude Desktop</p>
+  </div>
+  <span id="dot" class="dot" aria-hidden="true"></span>
+</header>
+<p id="status" class="status" role="status">Off</p>
+
+<section>
+  <label class="row">
+    <span><b>Allow Claude to connect</b><small>Off by default. Local only (127.0.0.1).</small></span>
+    <input id="enabled" type="checkbox" role="switch">
+  </label>
+</section>
+
+<section>
+  <button id="share" class="primary" type="button">Share this tab</button>
+  <p id="shareNote" class="note"></p>
+  <ul id="shared" class="list"></ul>
+  <button id="stopAll" class="link" type="button" hidden>Stop sharing all tabs</button>
+</section>
+
+<details id="pairBox">
+  <summary>Pair with the server</summary>
+  <p class="note">Run <code>node server/src/index.js token</code> and copy the port and token here. Once.</p>
+  <label>Port <input id="port" type="number" min="1024" max="65535"></label>
+  <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <button id="savePair" type="button">Save and connect</button>
+  <p id="pairNote" class="note"></p>
+</details>
+
+<details>
+  <summary>Blocked sites</summary>
+  <p class="note">Claude can never act on these, even in a tab you shared. One per line. <code>*.example.com</code> includes subdomains.</p>
+  <textarea id="deny" rows="6" spellcheck="false"></textarea>
+  <div class="two"><button id="saveDeny" type="button">Save</button><button id="resetDeny" type="button" class="link">Reset to default</button></div>
+</details>
+
+<details>
+  <summary>Recent activity</summary>
+  <p class="note">What Claude did on your shared tabs. Page content and typed text are never logged.</p>
+  <ol id="log" class="log"></ol>
+</details>
+
+<footer>Open source (MIT). No data leaves your computer.</footer>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

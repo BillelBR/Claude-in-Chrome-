@@ -1,0 +1,4 @@
+node_modules/
+test/popup.png
+*.log
+.DS_Store

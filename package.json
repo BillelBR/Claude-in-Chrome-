@@ -1,0 +1,17 @@
+{
+  "name": "browser-bridge-for-claude",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Chrome extension + local MCP server so Claude Code and Claude Desktop can work in the tabs you share.",
+  "type": "module",
+  "scripts": {
+    "start": "node server/src/index.js",
+    "token": "node server/src/index.js token",
+    "test": "node test/e2e.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright": "^1.50.0"
+  },
+  "license": "MIT"
+}

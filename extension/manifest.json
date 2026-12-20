@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Bridge for Claude",
+  "short_name": "Browser Bridge",
+  "version": "0.1.0",
+  "description": "Lets Claude Code or Claude Desktop work in the browser tabs you choose to share. Runs only on your computer. Open source.",
+  "minimum_chrome_version": "116",
+  "permissions": ["tabs", "scripting", "storage", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": {
+    "default_title": "Browser Bridge for Claude",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+  },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+}
