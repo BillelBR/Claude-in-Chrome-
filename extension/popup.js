@@ -1,6 +1,13 @@
 import { DEFAULT_PORT, PRESETS, effectiveDeny, hostMatches } from "./defaults.js";
 
 const $ = (id) => document.getElementById(id);
+const POWERS = [
+  { id: "newTabs", label: "New tabs", help: "Open tabs, and follow links that open a new tab. Tabs it opens are shared automatically." },
+  { id: "downloads", label: "Downloads", help: "Download files and see them. Each download asks you. With this off, a download that Claude’s click starts is cancelled." },
+  { id: "uploads", label: "Uploads", help: "Attach a file from your computer to a page. You approve every file." },
+  { id: "realInput", label: "Real mouse and keyboard", help: "Clicks and keys the page cannot tell from yours. Chrome shows a “debugging” bar while it is used." },
+  { id: "devtools", label: "Console and network", help: "Read the page’s console messages and the list of requests it makes (addresses only, no content, no cookies). Chrome shows a “debugging” bar." },
+];
 const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } };
 const isWeb = (u) => /^https?:\/\//i.test(u || "");
 const send = (msg) => chrome.runtime.sendMessage(msg);
@@ -8,7 +15,7 @@ const send = (msg) => chrome.runtime.sendMessage(msg);
 let currentTab = null;
 
 async function render() {
-  const local = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", denyOff: [], denyCustom: [] });
+  const local = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", denyOff: [], denyCustom: [], powers: {}, confirmMode: "risky" });
   const deny = effectiveDeny(local.denyOff, local.denyCustom);
   const sess = await chrome.storage.session.get({ shared: {}, status: {}, log: [] });
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -35,6 +42,30 @@ async function render() {
   $("blockThis").hidden = !curHost || !isWeb(tab.url);
   $("blockThis").textContent = `Block ${curHost}`;
   $("blockThis").disabled = hostMatches(curHost, deny);
+  const pw = $("powers");
+  pw.textContent = "";
+  for (const p of POWERS) {
+    const li = document.createElement("li");
+    const lab = document.createElement("label");
+    lab.className = "row";
+    const sp = document.createElement("span");
+    const b = document.createElement("b"); b.textContent = p.label;
+    const sm = document.createElement("small"); sm.textContent = p.help;
+    sp.append(b, sm);
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.setAttribute("role", "switch"); cb.dataset.id = p.id;
+    cb.checked = !!local.powers[p.id];
+    cb.setAttribute("aria-label", p.label);
+    cb.addEventListener("change", async () => {
+      const cur = (await chrome.storage.local.get({ powers: {} })).powers;
+      cur[p.id] = cb.checked;
+      await chrome.storage.local.set({ powers: cur });
+    });
+    lab.append(sp, cb);
+    li.append(lab);
+    pw.append(li);
+  }
+  if (document.activeElement !== $("confirmMode")) $("confirmMode").value = local.confirmMode;
   const ul0 = $("presets");
   ul0.textContent = "";
   for (const p of PRESETS) {
@@ -150,6 +181,7 @@ $("blockThis").addEventListener("click", async () => {
   const host = hostOf(currentTab && currentTab.url);
   if (host && await addSite(host)) await send({ cmd: "unshare", tabId: currentTab.id });
 });
+$("confirmMode").addEventListener("change", async (e) => { await chrome.storage.local.set({ confirmMode: e.target.value }); });
 $("allOn").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: [] }); });
 $("allOff").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: PRESETS.map((p) => p.id) }); });
 

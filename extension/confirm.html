@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser Bridge: your approval</title>
+<link rel="stylesheet" href="confirm.css">
+</head>
+<body>
+<p class="kicker">Browser Bridge for Claude asks you</p>
+<h1 id="action">…</h1>
+<dl id="rows"></dl>
+<p id="reason" class="reason"></p>
+<div class="buttons">
+  <button id="deny" type="button" class="deny">Don’t allow</button>
+  <button id="once" type="button" class="allow">Allow once</button>
+  <button id="site" type="button" class="allow soft">Allow on this site for 10 minutes</button>
+</div>
+<p id="left" class="left"></p>
+<script type="module" src="confirm.js"></script>
+</body>
+</html>

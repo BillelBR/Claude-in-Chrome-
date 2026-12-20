@@ -87,3 +87,41 @@ export function formatLayout(r, tabId) {
   L.push(`Corner radii: ${pct(d.radii)}`);
   return { head: L.slice(0, 3).join("\n"), body: L.slice(3).join("\n") };
 }
+
+const time = (t) => new Date(t).toLocaleTimeString();
+
+export function formatConsole(r) {
+  const L = [];
+  if (r.fresh) L.push("(Watching started now. Messages the page logged before are included; later ones appear on the next call.)");
+  if (!r.entries.length) L.push("No console messages.");
+  for (const e of r.entries) L.push(`${time(e.t)} [${e.level}] ${e.text}${e.where ? `  (${e.where})` : ""}`);
+  if (r.total > r.entries.length) L.push(`... ${r.total - r.entries.length} older messages not shown`);
+  return L.join("\n");
+}
+
+export function formatNetwork(r) {
+  const L = [];
+  if (r.fresh) L.push("(Watching started now. Requests from this moment on are listed below; the page's earlier requests are at the end.)");
+  L.push(r.requests.length ? "## Requests" : "No requests seen yet.");
+  for (const q of r.requests) {
+    const st = q.error ? `FAILED ${q.error}` : q.status == null ? "pending" : q.status;
+    L.push(`${q.method} ${st} ${q.type || ""} ${q.url}${q.size != null ? `  ${q.size} B` : ""}${q.ms != null ? `  ${q.ms} ms` : ""}`.replace(/ +/g, " "));
+  }
+  if (r.total > r.requests.length) L.push(`... ${r.total - r.requests.length} older requests not shown`);
+  if (r.hidden) L.push(`(${r.hidden} request(s) to blocked sites are not shown)`);
+  if (r.early) {
+    L.push("", "## Loaded before watching started (from the page's own performance log, no status codes)");
+    for (const e of r.early) L.push(`${e.kind} ${e.url}  ${e.ms} ms${e.size ? `  ${e.size} B` : ""}`);
+    if (!r.early.length) L.push("(nothing)");
+  }
+  return L.join("\n");
+}
+
+export function formatDownloads(r) {
+  if (!r.items.length) return "No downloads yet.";
+  return r.items.map((i) => {
+    if (i.blocked) return `#${i.id} from ${i.host}: blocked (the Downloads power was off)`;
+    const size = i.total > 0 ? `${i.bytes}/${i.total} B` : `${i.bytes} B`;
+    return `#${i.id} ${i.name || "(name pending)"}  ${i.state}${i.error ? ` (${i.error})` : ""}  ${size}  from ${i.host}${i.path ? `\n    path: ${i.path}` : ""}`;
+  }).join("\n");
+}

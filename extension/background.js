@@ -10,8 +10,9 @@ import { DEFAULT_PORT, effectiveDeny, hostMatches } from "./defaults.js";
 // ---------- storage helpers ----------
 // "deny" is computed: the presets that are switched on + the user's own sites.
 const getLocal = async () => {
-  const s = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", denyOff: [], denyCustom: [] });
+  const s = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", denyOff: [], denyCustom: [], powers: {}, confirmMode: "risky" });
   s.deny = effectiveDeny(s.denyOff, s.denyCustom);
+  s.powers = { newTabs: false, downloads: false, uploads: false, realInput: false, devtools: false, ...s.powers };
   return s;
 };
 const getSession = async (key, fallback) => {
@@ -22,7 +23,9 @@ const setSession = (key, value) => chrome.storage.session.set({ [key]: value });
 
 const getShared = () => getSession("shared", {});
 async function setShared(map) {
+  const before = await getShared();
   await setSession("shared", map);
+  for (const id of Object.keys(before)) if (!map[id]) { try { dbgRelease(Number(id)); } catch { /* not set up yet */ } }
   await refreshBadges();
 }
 
@@ -153,8 +156,9 @@ async function inPage(tabId, func, args = [], frameId = 0) {
 }
 
 // After an action, report where the tab is if it moved, and re-check the blocked list.
-async function settle(tabId, base) {
-  await sleep(350);
+// Also says if the action opened a tab or started a download.
+async function settle(tabId, base, since = Date.now()) {
+  await sleep(450);
   let t = await chrome.tabs.get(tabId).catch(() => null);
   if (!t) return base;
   if (t.status === "loading") t = await waitLoaded(tabId, 10000);
@@ -163,7 +167,13 @@ async function settle(tabId, base) {
     const shared = await getShared(); delete shared[tabId]; await setShared(shared);
     return `${base}\nThe page moved to ${hostOf(t.url)}, which is on the blocked list, so sharing of this tab was stopped.`;
   }
-  return base;
+  const notes = [];
+  for (const c of recentChildren.filter((x) => x.t >= since)) notes.push(`A new tab was opened and is shared: #${c.id} (see browser_tabs).`);
+  for (const d of trackedDl.filter((x) => x.t >= since)) {
+    const i = await dlInfo(d);
+    notes.push(i.blocked ? `A download from ${i.host} was blocked, because the Downloads power is off.` : `A download started: ${i.name || "(name not known yet)"}. Follow it with browser_downloads.`);
+  }
+  return notes.length ? `${base}\n${notes.join("\n")}` : base;
 }
 
 // ---------- refs: global eN numbers over all frames of the page ----------
@@ -318,6 +328,272 @@ async function shotAnnotated(tab) {
   }
 }
 
+// ---------- powers (switches the user turns on, all off by default) ----------
+async function requirePower(name, label) {
+  const { powers } = await getLocal();
+  if (!powers[name]) throw new Error(`This needs the "${label}" power, and it is off. Ask the user to switch it on in the Browser Bridge popup, under Powers.`);
+}
+let lastActionAt = 0; // when Claude last acted on a page (used to link a download to its cause)
+const touch = () => { lastActionAt = Date.now(); };
+
+// ---------- asking the user (their own window, made by the extension, not by the page) ----------
+const pendingAsk = new Map();
+let askChain = Promise.resolve();
+function askUser(details) {
+  const run = () => new Promise((resolve) => {
+    const rid = crypto.randomUUID();
+    let winId = null, done = false, timer = null;
+    const finish = (ans) => {
+      if (done) return;
+      done = true; clearTimeout(timer); pendingAsk.delete(rid);
+      chrome.storage.session.remove("ask:" + rid);
+      if (winId != null) chrome.windows.remove(winId).catch(() => {});
+      resolve(ans);
+    };
+    pendingAsk.set(rid, { finish, get winId() { return winId; } });
+    chrome.storage.session.set({ ["ask:" + rid]: details }).then(() =>
+      chrome.windows.create({ url: chrome.runtime.getURL(`confirm.html?rid=${rid}`), type: "popup", width: 480, height: 520, focused: true })
+    ).then((w) => { winId = w.id; if (done) chrome.windows.remove(w.id).catch(() => {}); }).catch(() => finish("deny"));
+    timer = setTimeout(() => finish("deny"), 120000);
+  });
+  const p = askChain.then(run, run);
+  askChain = p.catch(() => {});
+  return p;
+}
+chrome.windows.onRemoved.addListener((id) => { for (const a of pendingAsk.values()) if (a.winId === id) a.finish("deny"); });
+
+const DENIED = "The user did not allow this action. Do not try it again. Tell the user what you wanted to do and ask them.";
+// Decide if the user must confirm, ask, and throw if they say no.
+//   el: what describeFn found { label, role, risk }   always: uploads, downloads (asked even if confirmations are off)
+async function gate(tab, { action, el, always = false, rows = [] }) {
+  const { confirmMode } = await getLocal();
+  const risk = el && el.risk;
+  const need = always || confirmMode === "all" || (confirmMode === "risky" && !!risk);
+  if (!need) return;
+  const host = hostOf(tab.url);
+  const grants = await getSession("grants", {});
+  if (!always && grants[host] && grants[host] > Date.now()) return;
+  const all = [["Page", host]];
+  if (el && el.label) all.push(["Element", `${el.role ? el.role + " " : ""}“${el.label}”`]);
+  all.push(...rows);
+  const ans = await askUser({ action, host, rows: all, reason: risk ? `Why you are asked: ${risk}.` : always ? "This always needs your approval." : "You chose to confirm every action.", always });
+  if (ans === "deny") throw new Error(DENIED);
+  if (ans === "site" && !always) { grants[host] = Date.now() + 10 * 60000; await setSession("grants", grants); }
+}
+
+// ---------- the browser debugger (real mouse and keyboard, console, network) ----------
+const dbgState = new Map(); // tabId -> { reasons:Set, timers:{} }
+async function dbgUse(tabId, reason, idleMs = 0) {
+  if (!chrome.debugger) throw new Error("The debugger permission is missing. Reload the extension.");
+  let st = dbgState.get(tabId);
+  if (!st) {
+    try { await chrome.debugger.attach({ tabId }, "1.3"); }
+    catch (e) { if (!/already attached/i.test((e && e.message) || "")) throw new Error(`Chrome did not let the bridge attach to this tab (${e && e.message}). If DevTools is open on it, close DevTools.`); }
+    st = { reasons: new Set(), timers: {} };
+    dbgState.set(tabId, st);
+  }
+  st.reasons.add(reason);
+  clearTimeout(st.timers[reason]);
+  if (idleMs) st.timers[reason] = setTimeout(() => dbgDone(tabId, reason), idleMs);
+  return st;
+}
+function dbgDone(tabId, reason) {
+  const st = dbgState.get(tabId);
+  if (!st) return;
+  clearTimeout(st.timers[reason]);
+  st.reasons.delete(reason);
+  if (reason === "devtools") caps.delete(tabId);
+  if (!st.reasons.size) { dbgState.delete(tabId); chrome.debugger.detach({ tabId }).catch(() => {}); }
+}
+function dbgRelease(tabId) { for (const r of [...(dbgState.get(tabId)?.reasons || [])]) dbgDone(tabId, r); }
+const cdp = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
+
+// console and network, kept in memory only while a tab is being watched
+const caps = new Map(); // tabId -> { console:[], reqs:Map, order:[] }
+const SECRETISH = /token|key|secret|auth|sess|pass|code|sig|jwt|bearer|otp|csrf|cookie/i;
+function redactUrl(u) {
+  try {
+    const x = new URL(u);
+    if (x.protocol === "data:") return "data:";
+    for (const k of [...x.searchParams.keys()]) if (SECRETISH.test(k)) x.searchParams.set(k, "…");
+    x.username = ""; x.password = ""; x.hash = "";
+    return x.href.replace(/%E2%80%A6/g, "…").slice(0, 220);
+  } catch { return String(u).slice(0, 80); }
+}
+function onDbgEvent(src, method, p) {
+  const cap = caps.get(src.tabId);
+  if (!cap) return;
+  const push = (list, item, max) => { list.push(item); if (list.length > max) list.shift(); };
+  if (method === "Runtime.consoleAPICalled") {
+    push(cap.console, { t: Date.now(), level: p.type, text: (p.args || []).map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type)).join(" ").slice(0, 500) }, 300);
+  } else if (method === "Runtime.exceptionThrown") {
+    const d = p.exceptionDetails || {};
+    push(cap.console, { t: Date.now(), level: "error", text: `Uncaught: ${(d.exception && d.exception.description) || d.text || ""}`.slice(0, 500), where: d.url ? `${redactUrl(d.url)}:${d.lineNumber}` : "" }, 300);
+  } else if (method === "Log.entryAdded") {
+    const e = p.entry || {};
+    push(cap.console, { t: Date.now(), level: e.level === "verbose" ? "debug" : e.level, text: String(e.text || "").slice(0, 500), where: e.url ? redactUrl(e.url) : "", source: e.source }, 300);
+  } else if (method === "Network.requestWillBeSent") {
+    if (/^(data|blob|chrome-extension):/.test(p.request.url)) return;
+    cap.reqs.set(p.requestId, { method: p.request.method, url: p.request.url, type: p.type || "", t: Date.now(), status: null });
+    cap.order.push(p.requestId);
+    if (cap.order.length > 400) cap.reqs.delete(cap.order.shift());
+  } else if (method === "Network.responseReceived") {
+    const r = cap.reqs.get(p.requestId);
+    if (r) { r.status = p.response.status; r.mime = p.response.mimeType; }
+  } else if (method === "Network.loadingFinished") {
+    const r = cap.reqs.get(p.requestId);
+    if (r) { r.size = p.encodedDataLength; r.ms = Date.now() - r.t; }
+  } else if (method === "Network.loadingFailed") {
+    const r = cap.reqs.get(p.requestId);
+    if (r) { r.error = p.blockedReason ? `blocked (${p.blockedReason})` : p.errorText; r.ms = Date.now() - r.t; }
+  }
+}
+let dbgListening = false;
+function listenDebugger() {
+  if (dbgListening || !chrome.debugger) return;
+  dbgListening = true;
+  chrome.debugger.onEvent.addListener(onDbgEvent);
+  chrome.debugger.onDetach.addListener((src) => { dbgState.delete(src.tabId); caps.delete(src.tabId); });
+}
+listenDebugger();
+
+async function startCapture(tabId) {
+  await dbgUse(tabId, "devtools");
+  if (caps.has(tabId)) return { cap: caps.get(tabId), fresh: false };
+  const cap = { console: [], reqs: new Map(), order: [], started: Date.now() };
+  caps.set(tabId, cap);
+  await cdp(tabId, "Runtime.enable");
+  await cdp(tabId, "Log.enable");
+  await cdp(tabId, "Network.enable", { maxPostDataSize: 0 });
+  await sleep(350); // Chrome replays the console messages it already holds
+  return { cap, fresh: true };
+}
+
+// ---------- real mouse and keyboard ----------
+const KEYS = {
+  Enter: [13, "Enter", "\r"], Escape: [27, "Escape"], Tab: [9, "Tab"], Backspace: [8, "Backspace"], Delete: [46, "Delete"],
+  ArrowLeft: [37, "ArrowLeft"], ArrowUp: [38, "ArrowUp"], ArrowRight: [39, "ArrowRight"], ArrowDown: [40, "ArrowDown"],
+  Home: [36, "Home"], End: [35, "End"], PageUp: [33, "PageUp"], PageDown: [34, "PageDown"], Space: [32, "Space", " "], " ": [32, "Space", " "],
+};
+const EDIT_CMDS = { a: "selectAll", c: "copy", v: "paste", x: "cut", z: "undo", y: "redo" };
+async function cdpKey(tabId, spec) {
+  const parts = spec.length > 1 ? spec.split("+") : [spec];
+  const key = parts.pop() || "+";
+  let mods = 0;
+  for (const m of parts) {
+    const k = m.toLowerCase();
+    if (k === "alt") mods |= 1; else if (k === "ctrl" || k === "control") mods |= 2; else if (k === "meta" || k === "cmd" || k === "command") mods |= 4; else if (k === "shift") mods |= 8;
+    else throw new Error(`Unknown key modifier: ${m}`);
+  }
+  let vk, code, text;
+  if (KEYS[key]) [vk, code, text] = KEYS[key];
+  else if (key.length === 1) { vk = key.toUpperCase().charCodeAt(0); code = /[a-z]/i.test(key) ? "Key" + key.toUpperCase() : /\d/.test(key) ? "Digit" + key : ""; text = key; }
+  else throw new Error(`Unknown key: ${spec}`);
+  const printable = !!text && !(mods & 3);
+  const base = { modifiers: mods, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, code, key: key === "Space" ? " " : key };
+  const cmd = (mods & 2) && EDIT_CMDS[key.toLowerCase()];
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: printable ? "keyDown" : "rawKeyDown", ...base, ...(printable ? { text, unmodifiedText: text } : {}), ...(cmd ? { commands: [cmd] } : {}) });
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+}
+async function cdpType(tabId, text) {
+  if (text.length > 160) { await cdp(tabId, "Input.insertText", { text }); return; }
+  for (const ch of text) {
+    if (ch === "\n") { await cdpKey(tabId, "Enter"); continue; }
+    await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch, unmodifiedText: ch });
+    await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: ch });
+  }
+}
+async function cdpMouse(tabId, x, y, action, toX, toY) {
+  const m = (type, extra = {}) => cdp(tabId, "Input.dispatchMouseEvent", { type, x, y, ...extra });
+  await m("mouseMoved");
+  if (action === "hover") return;
+  if (action === "drag") {
+    await m("mousePressed", { button: "left", buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 8; i++) await m("mouseMoved", { x: x + ((toX - x) * i) / 8, y: y + ((toY - y) * i) / 8, button: "left", buttons: 1 });
+    await m("mouseReleased", { x: toX, y: toY, button: "left", buttons: 0, clickCount: 1 });
+    return;
+  }
+  const button = action === "right_click" ? "right" : "left";
+  const down = button === "right" ? 2 : 1;
+  for (let i = 1; i <= (action === "double_click" ? 2 : 1); i++) {
+    await m("mousePressed", { button, buttons: down, clickCount: i });
+    await m("mouseReleased", { button, buttons: 0, clickCount: i });
+  }
+}
+
+// ---------- new tabs ----------
+const recentChildren = []; // tabs the page opened by itself
+async function shareNew(tabId) {
+  const s = await getShared(); s[tabId] = true; await setShared(s);
+  const o = await getSession("opened", {}); o[tabId] = true; await setSession("opened", o);
+}
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!tab.openerTabId) return;
+  const shared = await getShared();
+  if (!shared[tab.openerTabId]) return;
+  const { powers } = await getLocal();
+  if (!powers.newTabs) return;
+  await shareNew(tab.id);
+  recentChildren.push({ id: tab.id, t: Date.now() });
+  if (recentChildren.length > 20) recentChildren.shift();
+  await addLog("new tab opened by the page");
+});
+
+// ---------- downloads ----------
+const trackedDl = []; // { id, t }
+async function sharedHosts() {
+  const hosts = new Set();
+  for (const id of Object.keys(await getShared())) { const t = await chrome.tabs.get(Number(id)).catch(() => null); if (t) hosts.add(hostOf(t.url)); }
+  return hosts;
+}
+chrome.downloads.onCreated.addListener(async (item) => {
+  if (Date.now() - lastActionAt > 20000) return; // only what Claude's own action just caused
+  if (trackedDl.some((d) => d.id === item.id)) return;
+  const hosts = await sharedHosts();
+  const near = [item.referrer, item.url, item.finalUrl].some((u) => hosts.has(hostOf(u)));
+  if (!near) return;
+  const { powers } = await getLocal();
+  if (!powers.downloads) {
+    chrome.downloads.cancel(item.id).catch(() => {});
+    chrome.downloads.erase({ id: item.id }).catch(() => {});
+    trackedDl.push({ id: item.id, t: Date.now(), blocked: true, host: hostOf(item.url) });
+    await addLog("download blocked (power is off)", hostOf(item.url));
+    return;
+  }
+  trackedDl.push({ id: item.id, t: Date.now(), host: hostOf(item.url) });
+  await addLog("download started", hostOf(item.url));
+});
+const baseName = (p) => String(p || "").split(/[\\/]/).pop();
+async function dlInfo(d) {
+  if (d.blocked) return { id: d.id, blocked: true, host: d.host };
+  const [it] = await chrome.downloads.search({ id: d.id });
+  if (!it) return { id: d.id, state: "gone", host: d.host };
+  return { id: it.id, name: baseName(it.filename), path: it.filename, state: it.state, error: it.error, bytes: it.bytesReceived, total: it.totalBytes, host: hostOf(it.url) };
+}
+const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+// real mouse click on a ref (main page only); inside iframes a normal click is used
+async function realClick(tab, f, l, ref) {
+  if (f !== 0) { const r = await inPage(tab.id, clickFn, [l], f); return { message: `${r.message} (inside an iframe, so a normal click was used instead of a real one)` }; }
+  await toFront(tab);
+  const r = await inPage(tab.id, rectFn, [l]);
+  await dbgUse(tab.id, "input", 30000);
+  await cdpMouse(tab.id, r.x + r.w / 2, r.y + r.h / 2, "click");
+  return { message: `Clicked ${ref} with a real mouse click.${r.covered ? ` Note: something else was on top at that point (${r.top}).` : ""}` };
+}
+async function realType(tab, f, l, text, submit, clear, ref) {
+  const fallback = async (why) => { const r = await inPage(tab.id, typeFn, [l, text, submit, clear], f); return { message: `${r.message} (${why}, so normal typing was used)` }; };
+  if (f !== 0) return fallback("inside an iframe");
+  await toFront(tab);
+  const prep = await inPage(tab.id, prepTypeFn, [l, clear]);
+  if (prep.kind !== "text") return fallback("this is not a text box");
+  await dbgUse(tab.id, "input", 30000);
+  if (clear && !text) await cdpKey(tab.id, "Delete");
+  else if (text) await cdpType(tab.id, text);
+  if (submit) await cdpKey(tab.id, "Enter");
+  return { message: `Typed ${text.length} characters into ${ref} with the real keyboard${submit ? " and pressed Enter" : ""}.` };
+}
+
 async function dispatch(method, p) {
   switch (method) {
     case "tabs.list": {
@@ -373,28 +649,169 @@ async function dispatch(method, p) {
     }
     case "page.click": {
       const tab = await guard(p.tabId);
+      if (p.real) await requirePower("realInput", "Real mouse and keyboard");
+      const since = Date.now(); touch();
       const { f, l } = await resolveRef(tab.id, String(p.ref));
-      const r = await inPage(tab.id, clickFn, [l], f);
+      const el = await inPage(tab.id, describeFn, [l, false], f);
+      await gate(tab, { action: p.real ? "Click (real mouse)" : "Click", el });
+      const r = p.real ? await realClick(tab, f, l, String(p.ref)) : await inPage(tab.id, clickFn, [l], f);
       await setLastFrame(tab.id, f);
-      await addLog(method, hostOf(tab.url));
-      return { message: await settle(tab.id, r.message) };
+      await addLog(method + (p.real ? " (real)" : ""), hostOf(tab.url));
+      touch();
+      return { message: await settle(tab.id, r.message, since) };
     }
     case "page.type": {
       const tab = await guard(p.tabId);
+      if (p.real) await requirePower("realInput", "Real mouse and keyboard");
+      const since = Date.now(); touch();
       const { f, l } = await resolveRef(tab.id, String(p.ref));
-      const r = await inPage(tab.id, typeFn, [l, String(p.text), !!p.submit, p.clear !== false], f);
+      const text = String(p.text);
+      const el = await inPage(tab.id, describeFn, [l, !!p.submit], f);
+      if (el.sensitive) throw new Error("This is a password or payment card field. For safety, Claude does not type there: ask the user to enter it.");
+      await gate(tab, { action: p.submit ? "Type text and press Enter" : "Type text", el, rows: [["Text", text.slice(0, 120) + (text.length > 120 ? "…" : "")]] });
+      const r = p.real ? await realType(tab, f, l, text, !!p.submit, p.clear !== false, String(p.ref)) : await inPage(tab.id, typeFn, [l, text, !!p.submit, p.clear !== false], f);
       await setLastFrame(tab.id, f);
-      await addLog(method, hostOf(tab.url)); // the text typed is never logged
-      return { message: await settle(tab.id, r.message) };
+      await addLog(method + (p.real ? " (real)" : ""), hostOf(tab.url)); // the text typed is never logged
+      touch();
+      return { message: await settle(tab.id, r.message, since) };
     }
     case "page.key": {
       const tab = await guard(p.tabId);
+      if (p.real) await requirePower("realInput", "Real mouse and keyboard");
+      const since = Date.now(); touch();
+      const key = String(p.key);
       let f = await lastFrame(tab.id);
+      if (/^(enter|space| )$/i.test(key.split("+").pop())) {
+        const el = await inPage(tab.id, describeFn, [null, true], f).catch(() => inPage(tab.id, describeFn, [null, true], 0));
+        await gate(tab, { action: `Press ${key}`, el });
+      }
       let r;
-      try { r = await inPage(tab.id, keyFn, [String(p.key)], f); }
-      catch (e) { if (f === 0) throw e; f = 0; r = await inPage(tab.id, keyFn, [String(p.key)], 0); }
+      if (p.real) {
+        await toFront(tab);
+        await dbgUse(tab.id, "input", 30000);
+        await cdpKey(tab.id, key);
+        r = { message: `Pressed ${key} with the real keyboard.` };
+      } else {
+        try { r = await inPage(tab.id, keyFn, [key], f); }
+        catch (e) { if (f === 0) throw e; f = 0; r = await inPage(tab.id, keyFn, [key], 0); }
+      }
+      await addLog(method + (p.real ? " (real)" : ""), hostOf(tab.url));
+      touch();
+      return { message: await settle(tab.id, r.message, since) };
+    }
+    case "page.mouse": {
+      await requirePower("realInput", "Real mouse and keyboard");
+      const tab = await guard(p.tabId);
+      const since = Date.now(); touch();
+      const act = String(p.action);
+      const a = await inPage(tab.id, pointFn, [Number(p.x), Number(p.y)]);
+      let to = null;
+      if (act === "drag") {
+        to = { x: a.x + (Number(p.toX) - Number(p.x)), y: a.y + (Number(p.toY) - Number(p.y)) };
+        if (!(to.x >= 0 && to.y >= 0 && to.x <= a.iw && to.y <= a.ih)) throw new Error("The drag ends outside the visible part of the page. Scroll first, or drag a shorter distance.");
+      }
+      const el = await inPage(tab.id, describeFn, [null, false, a.x, a.y]);
+      if (act !== "hover") await gate(tab, { action: `Mouse ${act.replace("_", " ")}`, el });
+      await toFront(tab);
+      await dbgUse(tab.id, "input", 30000);
+      await cdpMouse(tab.id, a.x, a.y, act, to && to.x, to && to.y);
+      await addLog(`${method} (${act})`, hostOf(tab.url));
+      touch();
+      const what = el && el.label ? ` on ${el.role || "element"} “${el.label}”` : "";
+      return { message: await settle(tab.id, `Mouse ${act.replace("_", " ")} at page position ${p.x},${p.y}${what}.`, since) };
+    }
+    case "page.console": {
+      await requirePower("devtools", "Console and network");
+      const tab = await guard(p.tabId);
+      const { cap, fresh } = await startCapture(tab.id);
+      const lv = p.level || "all";
+      const list = cap.console.filter((e) => lv === "all" || (lv === "error" && e.level === "error") || (lv === "warning" && (e.level === "error" || e.level === "warning")));
+      const out = list.slice(-100);
+      if (p.clear) cap.console.length = 0;
       await addLog(method, hostOf(tab.url));
-      return { message: await settle(tab.id, r.message) };
+      return { entries: out, total: list.length, fresh };
+    }
+    case "page.network": {
+      await requirePower("devtools", "Console and network");
+      const tab = await guard(p.tabId);
+      const { cap, fresh } = await startCapture(tab.id);
+      const { deny } = await getLocal();
+      let hidden = 0;
+      let reqs = cap.order.map((id) => cap.reqs.get(id)).filter(Boolean).filter((r) => { if (isDenied(hostOf(r.url), deny)) { hidden++; return false; } return true; });
+      if (p.filter) reqs = reqs.filter((r) => r.url.toLowerCase().includes(String(p.filter).toLowerCase()));
+      if (p.failedOnly) reqs = reqs.filter((r) => r.error || r.status >= 400);
+      const out = reqs.slice(-80).map((r) => ({ method: r.method, url: redactUrl(r.url), type: r.type, status: r.status, mime: r.mime, size: r.size, ms: r.ms, error: r.error }));
+      let early;
+      if (fresh) {
+        const e = await inPage(tab.id, perfFn).catch(() => ({ entries: [] }));
+        early = e.entries.filter((x) => !isDenied(hostOf(x.url), deny)).map((x) => ({ ...x, url: redactUrl(x.url) }));
+      }
+      if (p.clear) { cap.reqs.clear(); cap.order.length = 0; }
+      await addLog(method, hostOf(tab.url));
+      return { requests: out, hidden, early, total: reqs.length, fresh };
+    }
+    case "tab.new": {
+      await requirePower("newTabs", "New tabs");
+      if (!isWeb(p.url)) throw new Error("Only http and https addresses are allowed.");
+      const { deny } = await getLocal();
+      if (isDenied(hostOf(p.url), deny)) throw new Error(`${hostOf(p.url)} is on the user's blocked list.`);
+      const t = await chrome.tabs.create({ url: p.url, active: true });
+      await shareNew(t.id);
+      const done = await waitLoaded(t.id, 55000);
+      if (isDenied(hostOf(done.url), deny)) {
+        const shared = await getShared(); delete shared[t.id]; await setShared(shared);
+        throw new Error(`The page ended on ${hostOf(done.url)}, which is blocked. Sharing of this tab was stopped.`);
+      }
+      await addLog(method, hostOf(done.url));
+      return { id: t.id, title: done.title, url: done.url };
+    }
+    case "tab.close": {
+      await requirePower("newTabs", "New tabs");
+      const tab = await guard(p.tabId);
+      const opened = await getSession("opened", {});
+      if (!opened[tab.id]) throw new Error("Claude can only close tabs that it (or a shared page) opened. Tabs the user shared are closed by the user.");
+      await chrome.tabs.remove(tab.id);
+      await addLog(method);
+      return { message: `Closed tab ${tab.id}.` };
+    }
+    case "download.start": {
+      await requirePower("downloads", "Downloads");
+      if (!isWeb(p.url)) throw new Error("Only http and https addresses can be downloaded.");
+      const { deny } = await getLocal();
+      if (isDenied(hostOf(p.url), deny)) throw new Error(`${hostOf(p.url)} is on the user's blocked list.`);
+      const shared = await getShared();
+      const anyId = Object.keys(shared)[0];
+      const tab = anyId ? await chrome.tabs.get(Number(anyId)).catch(() => null) : null;
+      await gate(tab || { url: p.url }, { action: "Download a file to your computer", always: true, rows: [["From", redactUrl(p.url)]] });
+      touch();
+      const id = await chrome.downloads.download({ url: p.url, conflictAction: "uniquify" });
+      trackedDl.push({ id, t: Date.now(), host: hostOf(p.url) });
+      await addLog(method, hostOf(p.url));
+      return { id };
+    }
+    case "downloads.list": {
+      await requirePower("downloads", "Downloads");
+      const deadline = Date.now() + (p.wait ? 20000 : 0);
+      let items;
+      for (;;) {
+        items = await Promise.all(trackedDl.slice(-10).map(dlInfo));
+        if (Date.now() >= deadline || !items.some((i) => i.state === "in_progress")) break;
+        await sleep(400);
+      }
+      return { items };
+    }
+    case "page.upload": {
+      await requirePower("uploads", "Uploads");
+      const tab = await guard(p.tabId);
+      const { f, l } = await resolveRef(tab.id, String(p.ref));
+      const name = baseName(p.name);
+      const bytes = Math.floor((String(p.data).length * 3) / 4);
+      const input = await inPage(tab.id, fileInputFn, [l], f);
+      await gate(tab, { action: "Upload a file from your computer", always: true, el: { label: input.label, role: "file input" }, rows: [["File", name], ["Folder", String(p.dir || "")], ["Size", fmtSize(bytes)], ["Sent to", hostOf(tab.url)]] });
+      touch();
+      const r = await inPage(tab.id, uploadFn, [l, name, String(p.mime || "application/octet-stream"), String(p.data)], f);
+      await addLog(method, hostOf(tab.url)); // file names are not logged
+      return { message: r.message };
     }
     case "page.scroll": {
       const tab = await guard(p.tabId);
@@ -434,7 +851,8 @@ function snapshotFn(deny) {
   if (!isTop && (innerWidth < 24 || innerHeight < 24)) return { skipped: "tiny" };
   const maxEls = isTop ? 250 : 60, maxText = isTop ? 6000 : 1500;
 
-  document.querySelectorAll("[data-bb-ref]").forEach((e) => e.removeAttribute("data-bb-ref"));
+  const refMap = new Map();
+  globalThis.__bbRefs = refMap; // refs live here, so the page's own markup is never touched and shadow DOM works
   const SEL = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[role=option],[contenteditable=""],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"])';
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -453,6 +871,7 @@ function snapshotFn(deny) {
     if (tag === "input") {
       if (["button", "submit", "reset", "image"].includes(type)) return "button";
       if (type === "checkbox" || type === "radio") return type;
+      if (type === "file") return "fileinput";
       if (type === "search") return "searchbox";
       return "textbox";
     }
@@ -476,7 +895,7 @@ function snapshotFn(deny) {
     return /card.?(number|num|no)\b|cvc|cvv|cvn|security.?code|\biban\b|\bcc-?(num|exp|csc)/i.test([el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")].join(" "));
   };
   const regionOf = (el) => {
-    for (let p = el; p && p !== document.body; p = p.parentElement) {
+    for (let p = el; p && p !== document.body; p = p.parentElement || (p.getRootNode() && p.getRootNode().host)) {
       const tag = p.tagName.toLowerCase(), role = p.getAttribute("role");
       if (tag === "dialog" || role === "dialog" || role === "alertdialog" || p.getAttribute("aria-modal") === "true") return "dialog";
       if (role === "banner" || (tag === "header" && !p.closest("article,section,main,aside,nav"))) return "header";
@@ -490,7 +909,19 @@ function snapshotFn(deny) {
   const out = [];
   let more = 0;
   let n = 0;
-  for (const el of document.querySelectorAll(SEL)) {
+  // every element that matches, also inside open shadow roots
+  const found = [];
+  const shadows = [];
+  let scanned = 0;
+  const gather = (root) => {
+    for (const e of root.querySelectorAll("*")) {
+      if (++scanned > 30000) return;
+      if (e.matches(SEL)) found.push(e);
+      if (e.shadowRoot) { shadows.push(e.shadowRoot); gather(e.shadowRoot); }
+    }
+  };
+  gather(document);
+  for (const el of found) {
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute("type") || "").toLowerCase();
     if (tag === "input" && type === "hidden") continue;
@@ -499,7 +930,7 @@ function snapshotFn(deny) {
     if (generic && el.querySelector("a[href],button,input,select,textarea")) continue;
     if (out.length >= maxEls) { more++; continue; }
     const ref = "e" + (++n);
-    el.setAttribute("data-bb-ref", ref);
+    refMap.set(ref, el);
     const r = el.getBoundingClientRect();
     const item = {
       ref, role: roleOf(el), name: nameOf(el), region: regionOf(el),
@@ -516,7 +947,10 @@ function snapshotFn(deny) {
     if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
     out.push(item);
   }
-  const raw = (document.body && document.body.innerText) || "";
+  let raw = (document.body && document.body.innerText) || "";
+  // innerText does not reach into shadow roots: add their text at the end
+  const inner = shadows.map((r) => Array.from(r.children).map((c) => c.innerText || "").join("\n").trim()).filter(Boolean);
+  if (inner.length) raw += "\n\n[text inside shadow components]\n" + inner.join("\n");
   const text = raw.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   return {
     url: location.href, title: document.title,
@@ -530,8 +964,8 @@ function snapshotFn(deny) {
 function clickFn(deny, ref) {
   const host = location.hostname.toLowerCase();
   if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
-  const el = document.querySelector(`[data-bb-ref="${ref}"]`);
-  if (!el) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
   if (el.disabled) return { error: `Element ${ref} is disabled.` };
   el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   const r = el.getBoundingClientRect();
@@ -549,8 +983,8 @@ function clickFn(deny, ref) {
 function typeFn(deny, ref, text, submit, clear) {
   const host = location.hostname.toLowerCase();
   if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
-  const el = document.querySelector(`[data-bb-ref="${ref}"]`);
-  if (!el) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
   const tag = el.tagName.toLowerCase();
   const type = (el.getAttribute("type") || "text").toLowerCase();
   if (tag === "input" && type === "password") return { error: "This is a password field. For safety, Claude does not type passwords: ask the user to type it." };
@@ -628,6 +1062,111 @@ function scrollFn(deny, direction, amount) {
   return { message: `Scrolled ${direction}. Now at ${Math.round(scrollY)}px of ${document.documentElement.scrollHeight}px.` };
 }
 
+// ----- what is this element, and is it a risky thing to press? -----
+function describeFn(deny, ref, submit, x, y) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
+  const clean = (s, n = 80) => (s || "").replace(/\s+/g, " ").trim().slice(0, n);
+  let el = null;
+  if (ref) {
+    el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+    if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  } else if (typeof x === "number") {
+    el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) { const i = el.shadowRoot.elementFromPoint(x, y); if (!i || i === el) break; el = i; }
+  } else {
+    el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    if (el === document.body) el = null;
+  }
+  if (!el) return { label: "", role: "", risk: "", sensitive: false };
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute("type") || "").toLowerCase();
+  const sensitive = tag === "input" && (type === "password" || /(^|\s)cc-/.test((el.getAttribute("autocomplete") || "").toLowerCase()) ||
+    /card.?(number|num|no)\b|cvc|cvv|cvn|security.?code|\biban\b|\bcc-?(num|exp|csc)/i.test([el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")].join(" ")));
+  const labelOf = (e) => clean(e.getAttribute("aria-label") || e.innerText || e.value || e.getAttribute("title") || e.getAttribute("alt") || "");
+  let target = el.closest ? el.closest('button,a[href],[role=button],input[type=submit],input[type=button],summary,[onclick]') || el : el;
+  const isField = tag === "input" || tag === "textarea" || tag === "select";
+  if (submit && isField) {
+    const form = el.form || (el.closest && el.closest("form"));
+    const sb = form && form.querySelector('button[type=submit],input[type=submit],button:not([type])');
+    if (sb) target = sb;
+  }
+  const label = labelOf(target) || labelOf(el);
+  const lat = /\b(delete|remove|erase|destroy|wipe|pay|buy|purchase|order|checkout|subscribe|unsubscribe|transfer|withdraw|send|post|publish|submit|confirm|deactivate|terminate|revoke|unlink|donate|reserve|approve|supprimer|effacer|payer|acheter|commander|envoyer|publier|valider|confirmer|virement|résilier)\b/i;
+  const arb = /(حذف|إزالة|مسح|دفع|ادفع|شراء|اشتر|إرسال|ارسال|أرسل|نشر|تأكيد|اشتراك|تحويل|سحب|إلغاء|الغاء)/;
+  let risk = "";
+  if (lat.test(label) || arb.test(label)) risk = `its label says “${label}”`;
+  else if (target.tagName.toLowerCase() === "a" && /\/(delete|remove|logout|signout|checkout|pay|purchase|unsubscribe|cancel)\b/i.test(new URL(target.href, location.href).pathname)) risk = "the link address looks like an action (" + new URL(target.href, location.href).pathname.slice(0, 60) + ")";
+  return { label, role: target.getAttribute("role") || target.tagName.toLowerCase(), risk, sensitive };
+}
+
+// real typing: checks the field, brings it into view, focuses it and selects the old text when it will be replaced
+function prepTypeFn(deny, ref, clear) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute("type") || "text").toLowerCase();
+  if (tag === "input" && type === "password") return { error: "This is a password field. For safety, Claude does not type passwords: ask the user to type it." };
+  if (tag === "input" && (/(^|\s)cc-/.test((el.getAttribute("autocomplete") || "").toLowerCase()) ||
+    /card.?(number|num|no)\b|cvc|cvv|cvn|security.?code|\biban\b|\bcc-?(num|exp|csc)/i.test([el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")].join(" ")))) {
+    return { error: "This looks like a payment card field. For safety, Claude does not type payment details: ask the user to enter them." };
+  }
+  const textual = (tag === "input" && !["checkbox", "radio", "file", "button", "submit", "reset", "image", "range", "color"].includes(type)) || tag === "textarea";
+  if (!textual && !el.isContentEditable) return { kind: "other" };
+  el.scrollIntoView({ block: "center", behavior: "instant" });
+  el.focus({ preventScroll: true });
+  if (clear) {
+    if (textual) el.select();
+    else { const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  }
+  return { kind: "text" };
+}
+
+// page position (as in the snapshot) -> position in the window, scrolling there if it is out of sight
+function pointFn(deny, px, py) {
+  let vx = px - scrollX, vy = py - scrollY;
+  if (vx < 0 || vy < 0 || vx > innerWidth || vy > innerHeight) {
+    scrollTo({ left: Math.max(0, px - innerWidth / 2), top: Math.max(0, py - innerHeight / 2), behavior: "instant" });
+    vx = px - scrollX; vy = py - scrollY;
+  }
+  if (vx < 0 || vy < 0 || vx > innerWidth || vy > innerHeight) return { error: "That position is outside the page." };
+  return { x: vx, y: vy, iw: innerWidth, ih: innerHeight };
+}
+
+function fileInputFn(deny, ref) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  if (el.tagName.toLowerCase() !== "input" || (el.getAttribute("type") || "").toLowerCase() !== "file") return { error: `Element ${ref} is not a file input. Look for an element with the role "fileinput" in the snapshot.` };
+  const lab = el.labels && el.labels.length ? el.labels[0].innerText : el.getAttribute("aria-label") || el.name || "";
+  return { label: String(lab).replace(/\s+/g, " ").trim().slice(0, 60), multiple: el.multiple, accept: el.accept || "" };
+}
+function uploadFn(deny, ref, name, mime, b64) {
+  const host = location.hostname.toLowerCase();
+  if (deny.some((p) => { p = String(p).trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; })) return { error: "This frame is on the blocked list." };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const dt = new DataTransfer();
+  if (el.multiple) for (const old of el.files) dt.items.add(old);
+  dt.items.add(new File([bytes], name, { type: mime }));
+  el.files = dt.files;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return { message: `Attached ${name} (${bytes.length} bytes) to ${ref}. The page now has ${el.files.length} file(s) selected there.` };
+}
+
+// what the page loaded before the bridge started watching
+function perfFn() {
+  return { entries: performance.getEntriesByType("resource").slice(-60).map((e) => ({ url: e.name, kind: e.initiatorType, ms: Math.round(e.duration), size: e.transferSize })) };
+}
+
 // ----- picture helpers (run in the page) -----
 function pageInfoFn() {
   return { sh: document.documentElement.scrollHeight, ih: innerHeight, iw: innerWidth, sy: Math.round(scrollY) };
@@ -648,11 +1187,17 @@ function hideFixedFn(deny, hide) {
   return { ok: true };
 }
 function rectFn(deny, ref) {
-  const el = document.querySelector(`[data-bb-ref="${ref}"]`);
-  if (!el) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
+  const el = globalThis.__bbRefs && globalThis.__bbRefs.get(ref);
+  if (!el || !el.isConnected) return { error: `Element ${ref} was not found. Take a new snapshot first.` };
   el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   const r = el.getBoundingClientRect();
-  return { x: r.left, y: r.top, w: r.width, h: r.height, iw: innerWidth, ih: innerHeight };
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  let hit = document.elementFromPoint(cx, cy);
+  while (hit && hit.shadowRoot) { const i = hit.shadowRoot.elementFromPoint(cx, cy); if (!i || i === hit) break; hit = i; }
+  const within = (a, b) => { for (let n = b; n; n = n.parentNode || n.host) if (n === a) return true; return false; };
+  const covered = !!hit && !within(el, hit) && !within(hit, el);
+  const top = covered ? (hit.getAttribute("aria-label") || hit.innerText || hit.tagName).replace(/\s+/g, " ").trim().slice(0, 50) : "";
+  return { x: r.left, y: r.top, w: r.width, h: r.height, iw: innerWidth, ih: innerHeight, covered, top };
 }
 // numbered boxes over the elements that are on screen (set-of-marks), removed again after the picture
 function marksFn(deny, items) {
@@ -664,8 +1209,8 @@ function marksFn(deny, items) {
   layer.style.cssText = "all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;";
   const done = [];
   for (const it of items) {
-    const el = document.querySelector(`[data-bb-ref="${it.l}"]`);
-    if (!el) continue;
+    const el = globalThis.__bbRefs && globalThis.__bbRefs.get(it.l);
+    if (!el || !el.isConnected) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue;
     const box = document.createElement("div");
@@ -710,9 +1255,13 @@ function layoutFn(deny, maxBlocks) {
   function build(parent, depth, hops) {
     const kids = [];
     if (depth > 6 || hops > 40) return kids;
-    for (const ch of parent.children) {
+    const tp = parent.tagName ? parent.tagName.toLowerCase() : "";
+    let kidsOf = (parent.shadowRoot || parent).children;
+    if (tp === "slot") { const a = parent.assignedElements({ flatten: true }); kidsOf = a.length ? a : parent.children; }
+    for (const ch of kidsOf) {
       if (count >= maxBlocks) break;
       const tag = ch.tagName.toLowerCase();
+      if (tag === "slot") { kids.push(...build(ch, depth, hops + 1)); continue; }
       if (/^(script|style|link|meta|noscript|svg|path|br|template)$/.test(tag)) continue;
       if (!vis(ch)) continue;
       const cs = getComputedStyle(ch);
@@ -835,6 +1384,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply({ ok: true });
     } else if (msg.cmd === "unshareAll") {
       await setShared({}); await addLog("unshare all"); reply({ ok: true });
+    } else if (msg.cmd === "confirmAnswer") {
+      const a = pendingAsk.get(msg.rid);
+      if (a && ["once", "site", "deny"].includes(msg.answer)) { a.finish(msg.answer); reply({ ok: true }); } else reply({ ok: false, error: "expired" });
     } else if (msg.cmd === "reconnect") {
       disconnect(); await connect(); reply({ ok: true });
     } else reply({ ok: false });
@@ -844,10 +1396,16 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && (changes.enabled || changes.token || changes.port)) { disconnect(); connect(); }
+  if (area === "local" && changes.powers) {
+    const now = changes.powers.newValue || {};
+    if (!now.devtools) for (const id of [...caps.keys()]) dbgDone(id, "devtools");
+    if (!now.realInput) for (const [id, st] of dbgState) if (st.reasons.has("input")) dbgDone(id, "input");
+  }
 });
 
 // Stop sharing when a tab closes, or when it lands on a blocked site.
 chrome.tabs.onRemoved.addListener(async (id) => {
+  dbgState.delete(id); caps.delete(id);
   const shared = await getShared();
   if (shared[id]) { delete shared[id]; await setShared(shared); }
 });

@@ -1,7 +1,7 @@
 {
   "name": "browser-bridge-for-claude",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Chrome extension + local MCP server so Claude Code and Claude Desktop can work in the tabs you share.",
   "type": "module",
   "scripts": {

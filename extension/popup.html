@@ -39,6 +39,20 @@
   <p id="pairNote" class="note"></p>
 </details>
 
+<details id="powersBox">
+  <summary>Powers <small>(all off by default)</small></summary>
+  <p class="note">Extra things Claude can do. Each one is yours to switch on. Switch off whatever you do not need.</p>
+  <ul id="powers" class="presets"></ul>
+  <label class="field">Ask me before…
+    <select id="confirmMode">
+      <option value="risky">risky actions (delete, pay, send, submit…)</option>
+      <option value="all">every click and typing</option>
+      <option value="off">nothing (not recommended)</option>
+    </select>
+  </label>
+  <p class="note">Uploads and downloads always ask you, whatever you choose here.</p>
+</details>
+
 <details id="denyBox">
   <summary>Blocked sites</summary>
   <p class="note">Claude can never act on a blocked site, even in a tab you shared. Switch each one on or off.</p>

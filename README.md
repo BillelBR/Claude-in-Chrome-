@@ -59,6 +59,22 @@ Open the popup, *Blocked sites*. Every built-in group has its own switch, so you
 
 You can also add your own sites: type one (`example.com`, or `*.example.com` to include subdomains) and press Add, or press **Block this site** while you are on it. Each one has a Remove button. Switching a group off means Claude may act on that site in a tab you shared. Passwords and card numbers stay refused whatever you choose.
 
+## Powers (all off by default) and approvals
+
+Open the popup, **Powers**. Each one is a switch you turn on only if you need it:
+
+| Power | What it allows | Note |
+|---|---|---|
+| New tabs | Claude opens tabs; links that open a tab are followed and shared | Claude can close only tabs it (or a shared page) opened |
+| Downloads | Download a file by address and see downloads | You approve each download. With the power off, a download that Claude's click starts is cancelled |
+| Uploads | Attach a file from your computer to a page | You see the file name, folder, size and site, and approve **each file**. Secret-looking files and files over 10 MB are never sent |
+| Real mouse and keyboard | Clicks, typing, keys and mouse moves that the page cannot tell from yours (also drag, double click, Ctrl+A...) | Uses Chrome's debugger: Chrome shows a "debugging" bar while it is used |
+| Console and network | Read console messages and the list of requests of a tab | Addresses and statuses only. No headers, cookies or bodies. Secret-looking query values are hidden. Same debugging bar |
+
+**Ask me before...** (popup, same section): *risky actions* (default: buttons and links whose name says delete, pay, buy, order, send, post, publish, submit, confirm, and the French and Arabic equivalents), *every click and typing*, or *nothing*. A small window made by the extension (not by the page) shows what Claude wants to do and where; you choose *Don't allow*, *Allow once*, or *Allow on this site for 10 minutes*. No answer in 2 minutes, or closing the window, counts as no. If you say no, Claude is told not to try again.
+
+Uploads and downloads always ask, whatever you chose.
+
 ## Seeing a page like a person
 
 Claude gets three ways to look at a page:
@@ -74,10 +90,15 @@ Claude gets three ways to look at a page:
 | `browser_tabs` | List the tabs you shared |
 | `browser_snapshot` | Read a tab: title, address, interactive elements with refs (`e12`, iframes included), position and page area of each, visible text |
 | `browser_layout` | Structure, positions, headings, images, fonts and colours of the page |
-| `browser_click` | Click an element by ref |
-| `browser_type` | Type into a field or choose an option (never passwords) |
-| `browser_press_key` | Enter, Escape, Tab, arrows, PageDown... |
+| `browser_click` | Click an element by ref (`real` = a real mouse click) |
+| `browser_type` | Type into a field or choose an option (never passwords or card numbers; `real` = real keyboard) |
+| `browser_press_key` | Enter, Escape, Tab, arrows, PageDown... (`real` also accepts Ctrl+A, Shift+Tab...) |
 | `browser_scroll` | Scroll up, down, top or bottom |
+| `browser_new_tab`, `browser_close_tab` | Open a tab (shared at once); close one Claude opened (New tabs power) |
+| `browser_download`, `browser_downloads` | Download by address; list downloads and their file paths (Downloads power) |
+| `browser_upload` | Attach a file to a file input, after you approve it (Uploads power) |
+| `browser_mouse` | Real click, double click, right click, hover, drag at page coordinates (Real input power) |
+| `browser_console`, `browser_network` | Console messages and requests of a tab (Console and network power) |
 | `browser_screenshot` | A picture of the tab: visible part, full page, one element, or with numbered marks |
 | `browser_navigate` | Go to an http(s) address (not on the blocked list) |
 | `browser_history` | Back and forward |
@@ -86,13 +107,16 @@ Claude gets three ways to look at a page:
 ## Known limits
 
 - Works with a Chromium browser on desktop. It is not on the Chrome Web Store yet: you load it unpacked from the downloaded zip.
+- Shadow DOM: open shadow roots are read and used. Closed ones cannot be seen by any extension.
 - iframes are supported (up to 8 per page, from http/https sites that are not blocked, so payment-card frames are left out on purpose). Elements inside shadow DOM, and iframes that are empty or `about:blank`, are not listed yet. An element inside an iframe cannot be cropped on its own; use `annotate`.
 - Full-page screenshots scroll the window and stitch up to 8 screens (Chrome allows about 2 captures a second, so it takes a few seconds). Pages that scroll inside an inner panel instead of the window are captured only as far as the window scrolls. A scrollbar may show in the picture.
 - `browser_layout` describes the top page, not the inside of iframes.
 - Clicks and keys are sent as page events, so a few sites that insist on "real" input may ignore them.
 - One Claude app at a time can use the server (they share one port). Use `--port` for a second one.
 - Screenshots need the tab visible: the tab is brought to the front of its window.
-- No file upload, no downloads, no new tabs opened by Claude (links that open a new tab will not be followed).
+- Drag-and-drop upload zones without a file input are not supported (use `browser_mouse` only for dragging on the page). Upload limit 10 MB.
+- Real mouse and keyboard work on the top page; inside iframes a normal click is used. Console and network cover the top page.
+- Chrome shows warnings at install (debugger, downloads) because these powers exist; they do nothing until you switch them on.
 - The token file is plain text in `~/.browser-bridge/config.json`. On Windows the file permissions are those of your user folder.
 
 ## Develop and test

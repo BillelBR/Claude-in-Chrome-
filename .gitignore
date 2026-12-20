@@ -6,3 +6,5 @@ test/*.jpg
 test/popup-blocked.png
 dist/
 test/popup-custom.png
+test/popup-powers.png
+test/confirm.png

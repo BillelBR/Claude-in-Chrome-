@@ -32,6 +32,25 @@ const PAGE = (port) => `<!doctype html><title>Bridge test</title><body style="ma
 <button id=b onclick="document.getElementById('out').textContent='Clicked!'">Click me</button>
 <p id=out>nothing yet</p>
 <label for=cc>Card number</label><input id=cc autocomplete="cc-number" placeholder="Card number">
+<label for=ti>Trusted input</label><input id=ti>
+<button id=rb>Real btn</button><p id=out2></p>
+<a href="/second" target="_blank">Open new</a> <a href="/file.txt">Get file</a>
+<label for=up>Upload</label><input type=file id=up><p id=upout></p>
+<x-card></x-card>
+<script>
+console.log("early log");
+rb.addEventListener("click", (e) => { out2.textContent = "trusted=" + e.isTrusted; });
+rb.addEventListener("dblclick", () => { out2.textContent += " dbl"; });
+window.__ev = [];
+ti.addEventListener("keydown", (e) => __ev.push("kd:" + e.isTrusted));
+ti.addEventListener("input", (e) => __ev.push("in:" + e.isTrusted));
+up.addEventListener("change", async () => { const f = up.files[0]; upout.textContent = f.name + ":" + f.size + ":" + (await f.text()); });
+customElements.define("x-card", class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: "open" });
+    r.innerHTML = "<h3>Shadow title</h3><input placeholder='Shadow input'><button id=sb>Shadow go</button><p id=so></p>";
+    r.getElementById("sb").onclick = () => { r.getElementById("so").textContent = "Shadow clicked: " + r.querySelector("input").value; }; }
+});
+</script>
 <iframe src="http://localhost:${port}/frame" width=400 height=160 title="inner"></iframe>
 </main>
 <div style="height:3000px">tall</div>
@@ -40,6 +59,9 @@ const FRAME = `<!doctype html><title>Inner</title><body><h2>Frame says hi</h2>
 <label for=n>Inner name</label><input id=n>
 <button onclick="document.getElementById('fout').textContent='Frame got: '+document.getElementById('n').value">Inner go</button><p id=fout></p>`;
 const srv = http.createServer((req, res) => {
+  if (req.url.startsWith("/api/data")) { res.setHeader("content-type", "application/json"); res.end('{"ok":true}'); return; }
+  if (req.url.startsWith("/missing")) { res.statusCode = 404; res.end("nope"); return; }
+  if (req.url.startsWith("/file.txt")) { res.setHeader("content-type", "text/plain"); res.setHeader("content-disposition", 'attachment; filename="hello.txt"'); res.end("hello from the server"); return; }
   res.setHeader("content-type", "text/html");
   res.end(req.url.startsWith("/second") ? "<title>Second page</title><h1>Second</h1>" : req.url.startsWith("/frame") ? FRAME : PAGE(srv.address().port));
 }).listen(0, "127.0.0.1");
@@ -77,7 +99,7 @@ const call = async (name, args = {}) => {
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check("server lists 11 tools", tools.length === 11, tools.join(","));
+  check("server lists 19 tools", tools.length === 19, tools.join(","));
 
   // not connected yet
   let r = await call("browser_tabs");
@@ -92,7 +114,7 @@ try {
   check("a connection without a chrome-extension origin is refused", bad === "refused", bad);
 
   // pair the extension
-  await sw.evaluate(async ({ port, token }) => { await chrome.storage.local.set({ enabled: true, port, token }); }, { port: PORT, token: cfg.token });
+  await sw.evaluate(async ({ port, token }) => { await chrome.storage.local.set({ enabled: true, port, token, confirmMode: "off" }); }, { port: PORT, token: cfg.token });
   for (let i = 0; i < 40; i++) {
     const st = await sw.evaluate(async () => (await chrome.storage.session.get({ status: {} })).status);
     if (st.connected) break; await new Promise((r) => setTimeout(r, 250));
@@ -222,6 +244,236 @@ try {
 
   r = await call("browser_wait", { tabId, text: "Second", ms: 2000 });
   check("wait for text", /appeared/.test(r.text), r.text);
+
+  // =========================== v0.3 ===========================
+  let askShot = false;
+  const gone = (p) => p.isClosed();
+  const answer = async (id) => {
+    let pg;
+    for (let i = 0; i < 50 && !pg; i++) { pg = ctx.pages().find((p) => !gone(p) && p.url().includes("confirm.html")); if (!pg) await new Promise((r) => setTimeout(r, 200)); }
+    if (!pg) return null;
+    await pg.waitForSelector("#rows div");
+    const text = await pg.textContent("body");
+    if (!askShot) { askShot = true; await pg.screenshot({ path: path.join(root, "test", "confirm.png") }); }
+    await pg.click("#" + id);
+    await pg.waitForEvent("close", { timeout: 3000 }).catch(() => {});
+    return text;
+  };
+  const askOpen = () => ctx.pages().some((p) => !gone(p) && p.url().includes("confirm.html"));
+  const setBridge = (o) => sw.evaluate(async (o) => { await chrome.storage.local.set(o); }, o);
+  const ON = { newTabs: true, downloads: true, uploads: true, realInput: true, devtools: true };
+
+  r = await call("browser_navigate", { tabId, url: base + "/" });
+  r = await call("browser_snapshot", { tabId });
+
+  // ---- shadow DOM ----
+  check("snapshot lists elements inside a shadow root", /"Shadow go"/.test(r.text) && /"Shadow input"/.test(r.text), r.text.slice(0, 1500));
+  check("visible text includes text inside a shadow root", /Shadow title/.test(r.text));
+  r2 = await call("browser_type", { tabId, ref: ref("Shadow input"), text: "deep" });
+  r2 = await call("browser_click", { tabId, ref: ref("Shadow go") });
+  const shadowOut = await page.evaluate(() => document.querySelector("x-card").shadowRoot.getElementById("so").textContent);
+  check("type and click inside a shadow root", !r2.err && shadowOut === "Shadow clicked: deep", shadowOut + " | " + r2.text);
+  check("the page's own markup is not touched by the bridge", (await page.evaluate(() => document.querySelectorAll("[data-bb-ref]").length)) === 0);
+
+  // ---- every power is off until the user switches it on ----
+  const tmpFile = path.join(os.tmpdir(), "bb-upload-test.txt");
+  fs.writeFileSync(tmpFile, "upload-body-123");
+  for (const [name, args, word] of [
+    ["browser_new_tab", { url: base + "/second" }, "New tabs"],
+    ["browser_mouse", { tabId, action: "click", x: 50, y: 50 }, "Real mouse"],
+    ["browser_console", { tabId }, "Console and network"],
+    ["browser_network", { tabId }, "Console and network"],
+    ["browser_download", { url: base + "/file.txt" }, "Downloads"],
+    ["browser_upload", { tabId, ref: ref("Upload"), path: tmpFile }, "Uploads"],
+    ["browser_click", { tabId, ref: ref("Real btn"), real: true }, "Real mouse"],
+  ]) {
+    r2 = await call(name, args);
+    check(`${name} is refused while its power is off`, r2.err && r2.text.includes(word) && /off/.test(r2.text), r2.text);
+  }
+  await setBridge({ powers: ON });
+
+  // ---- real mouse and keyboard ----
+  r = await call("browser_snapshot", { tabId });
+  const rb = ref("Real btn"), ti = ref("Trusted input");
+  await call("browser_click", { tabId, ref: rb });
+  check("a normal click is seen by the page as not trusted", (await page.textContent("#out2")) === "trusted=false", await page.textContent("#out2"));
+  r2 = await call("browser_click", { tabId, ref: rb, real: true });
+  check("a real click is seen by the page as trusted", !r2.err && (await page.textContent("#out2")) === "trusted=true", r2.text + " | " + (await page.textContent("#out2")));
+  r2 = await call("browser_type", { tabId, ref: ti, text: "abc", real: true });
+  const evs = await page.evaluate(() => window.__ev.join(","));
+  check("real typing: key and input events are trusted", !r2.err && (await page.inputValue("#ti")) === "abc" && /kd:true/.test(evs) && /in:true/.test(evs) && !/:false/.test(evs), r2.text + " | " + evs);
+  r2 = await call("browser_type", { tabId, ref: ti, text: "xy", real: true });
+  check("real typing replaces the old text", (await page.inputValue("#ti")) === "xy", await page.inputValue("#ti"));
+  await call("browser_click", { tabId, ref: rb, real: true });
+  r2 = await call("browser_press_key", { tabId, key: "End", real: true });
+  check("real key press (End scrolls down)", !r2.err && (await page.evaluate(() => scrollY)) > 500, r2.text);
+  r2 = await call("browser_press_key", { tabId, key: "Home", real: true });
+  check("real key press (Home scrolls up)", (await page.evaluate(() => scrollY)) === 0, r2.text);
+  r2 = await call("browser_press_key", { tabId, key: "Ctrl+Shift+K", real: true });
+  check("key combinations are accepted", !r2.err, r2.text);
+  r2 = await call("browser_press_key", { tabId, key: "Hyper+Q", real: true });
+  check("an unknown modifier is refused", r2.err && /modifier/i.test(r2.text), r2.text);
+  r = await call("browser_snapshot", { tabId });
+  const bm = r.text.match(/"Real btn" @(\d+),(\d+) (\d+)×(\d+)/);
+  const bx = Number(bm[1]) + Number(bm[3]) / 2, by = Number(bm[2]) + Number(bm[4]) / 2;
+  await page.evaluate(() => { document.getElementById("out2").textContent = ""; });
+  r2 = await call("browser_mouse", { tabId, action: "click", x: bx, y: by });
+  check("mouse click at page coordinates", !r2.err && (await page.textContent("#out2")) === "trusted=true" && /Real btn/.test(r2.text), r2.text + " | " + (await page.textContent("#out2")));
+  r2 = await call("browser_mouse", { tabId, action: "double_click", x: bx, y: by });
+  check("mouse double click", /dbl/.test(await page.textContent("#out2")), await page.textContent("#out2"));
+  await page.evaluate(() => { window.__d = []; document.body.addEventListener("mousedown", (e) => window.__d.push(["d", e.clientX, e.clientY]), true); document.body.addEventListener("mouseup", (e) => window.__d.push(["u", e.clientX, e.clientY]), true); });
+  r2 = await call("browser_mouse", { tabId, action: "drag", x: 100, y: 100, toX: 260, toY: 140 });
+  const drag = await page.evaluate(() => window.__d);
+  check("mouse drag goes from the start to the end point", !r2.err && drag.length === 2 && drag[0][0] === "d" && drag[1][0] === "u" && drag[1][1] - drag[0][1] === 160 && drag[1][2] - drag[0][2] === 40, JSON.stringify(drag) + r2.text);
+  r2 = await call("browser_mouse", { tabId, action: "click", x: 5000, y: 99999 });
+  check("a position outside the page is refused", r2.err, r2.text);
+
+  // ---- console and network ----
+  await page.evaluate(() => scrollTo(0, 0));
+  r2 = await call("browser_console", { tabId });
+  check("console: the first call includes what was logged before", !r2.err && /early log/.test(r2.text) && /<untrusted_page_content>/.test(r2.text), r2.text);
+  await page.evaluate(() => { console.warn("later warn"); console.error("boom"); fetch("/api/data?token=abc123&x=1"); fetch("/missing"); });
+  await page.waitForTimeout(700);
+  r2 = await call("browser_console", { tabId });
+  check("console: later messages appear", /\[warning\] later warn/.test(r2.text) && /\[error\] boom/.test(r2.text), r2.text);
+  r2 = await call("browser_console", { tabId, level: "error" });
+  check("console: level filter", /boom/.test(r2.text) && !/later warn/.test(r2.text), r2.text);
+  r2 = await call("browser_network", { tabId });
+  check("network: requests with status", /GET 200 \S* ?http:\/\/127\.0\.0\.1:\d+\/api\/data/.test(r2.text) && /404/.test(r2.text) && /missing/.test(r2.text), r2.text);
+  check("network: secret-looking values are hidden", /token=…/.test(r2.text) && !/abc123/.test(r2.text), r2.text);
+  r2 = await call("browser_network", { tabId, failedOnly: true });
+  check("network: only failures", /missing/.test(r2.text) && !/api\/data/.test(r2.text), r2.text);
+  r2 = await call("browser_network", { tabId, filter: "api/data" });
+  check("network: filter by address", /api\/data/.test(r2.text) && !/missing/.test(r2.text), r2.text);
+  await setBridge({ powers: { ...ON, devtools: false } });
+  await page.waitForTimeout(300);
+  r2 = await call("browser_console", { tabId });
+  check("console is refused again after the power is switched off", r2.err && /off/.test(r2.text), r2.text);
+  await setBridge({ powers: ON });
+
+  // ---- new tabs ----
+  r2 = await call("browser_new_tab", { url: base + "/second" });
+  const newId = Number((r2.text.match(/#(\d+)/) || [])[1]);
+  check("open a new tab (it is shared at once)", !r2.err && newId > 0 && /Second page/.test(r2.text), r2.text);
+  r2 = await call("browser_snapshot", { tabId: newId });
+  check("the new tab can be read", /Second/.test(r2.text), r2.text);
+  r2 = await call("browser_close_tab", { tabId });
+  check("a tab the user shared cannot be closed by Claude", r2.err && /only close tabs/.test(r2.text), r2.text);
+  r2 = await call("browser_close_tab", { tabId: newId });
+  check("close a tab Claude opened", !r2.err, r2.text);
+  r = await call("browser_snapshot", { tabId });
+  r2 = await call("browser_click", { tabId, ref: ref("Open new"), real: true });
+  const childId = Number((r2.text.match(/new tab was opened and is shared: #(\d+)/) || [])[1]);
+  check("a link that opens a new tab: the new tab is shared and reported", childId > 0, r2.text);
+  r2 = await call("browser_tabs");
+  check("the tab opened by the page is listed", r2.text.includes(`#${childId}`), r2.text);
+  r2 = await call("browser_close_tab", { tabId: childId });
+
+  // ---- downloads ----
+  r = await call("browser_snapshot", { tabId });
+  r2 = await call("browser_click", { tabId, ref: ref("Get file"), real: true });
+  check("a click that starts a download says so", /download started/i.test(r2.text), r2.text);
+  r2 = await call("browser_downloads", { wait: true });
+  check("the download is listed and completes (the test browser renames files itself)", /complete/.test(r2.text) && /21\/21 B/.test(r2.text) && /path: /.test(r2.text), r2.text);
+  await setBridge({ powers: { ...ON, downloads: false } });
+  r = await call("browser_snapshot", { tabId });
+  r2 = await call("browser_click", { tabId, ref: ref("Get file"), real: true });
+  check("with the Downloads power off a click's download is cancelled and reported", /blocked/i.test(r2.text), r2.text);
+  await setBridge({ powers: ON });
+  let pr = call("browser_download", { url: base + "/file.txt" });
+  let txt = await answer("deny");
+  r2 = await pr;
+  check("a download by address asks first; refusing stops it", r2.err && /did not allow/.test(r2.text) && /file\.txt/.test(txt || ""), r2.text + " | " + txt);
+  pr = call("browser_download", { url: base + "/file.txt" });
+  txt = await answer("once");
+  r2 = await pr;
+  check("allowing starts the download", !r2.err && /started/.test(r2.text), r2.text);
+  r2 = await call("browser_downloads", { wait: true });
+  check("it completes", (r2.text.match(/complete/g) || []).length >= 2, r2.text);
+
+  // ---- uploads: every file needs approval ----
+  r = await call("browser_snapshot", { tabId });
+  check("a file input is shown as fileinput", /fileinput "Upload"/.test(r.text), r.text.slice(0, 1200));
+  const upRef = ref("Upload");
+  pr = call("browser_upload", { tabId, ref: upRef, path: tmpFile });
+  txt = await answer("deny");
+  r2 = await pr;
+  check("upload: the approval shows file, folder, size and site", /bb-upload-test\.txt/.test(txt || "") && /127\.0\.0\.1/.test(txt || "") && /15 B/.test(txt || "") && !(await page.textContent("#upout")), txt);
+  check("upload: refusing sends nothing", r2.err && /did not allow/.test(r2.text) && (await page.textContent("#upout")) === "", r2.text);
+  pr = call("browser_upload", { tabId, ref: upRef, path: tmpFile });
+  txt = await answer("once");
+  r2 = await pr;
+  check("upload: allowing attaches the file", !r2.err && (await page.textContent("#upout")) === "bb-upload-test.txt:15:upload-body-123", r2.text + " | " + (await page.textContent("#upout")));
+  const sshDir = path.join(os.tmpdir(), ".ssh"); fs.mkdirSync(sshDir, { recursive: true });
+  const secret = path.join(sshDir, "id_rsa"); fs.writeFileSync(secret, "not a real key");
+  r2 = await call("browser_upload", { tabId, ref: upRef, path: secret });
+  check("upload: a file that looks like a secret is refused without asking", r2.err && /secrets/.test(r2.text) && !askOpen(), r2.text);
+  r2 = await call("browser_upload", { tabId, ref: ref("Search"), path: tmpFile });
+  check("upload: an element that is not a file input is refused without asking", r2.err && /not a file input/.test(r2.text) && !askOpen(), r2.text);
+  r2 = await call("browser_upload", { tabId, ref: upRef, path: path.join(os.tmpdir(), "bb-does-not-exist.txt") });
+  check("upload: a missing file is reported", r2.err && /not found/i.test(r2.text), r2.text);
+  fs.rmSync(sshDir, { recursive: true, force: true }); fs.rmSync(tmpFile, { force: true });
+
+  // ---- confirmation before risky actions ----
+  await setBridge({ confirmMode: "risky" });
+  await sw.evaluate(async () => { await chrome.storage.session.set({ grants: {} }); });
+  r = await call("browser_snapshot", { tabId });
+  const sendRef = ref("Send"), qRef = ref("Search"), cm = ref("Click me");
+  await page.evaluate(() => { document.getElementById("out").textContent = "before"; });
+  pr = call("browser_click", { tabId, ref: sendRef });
+  txt = await answer("deny");
+  r2 = await pr;
+  check("risky button: the user is asked and sees the page and the button", /127\.0\.0\.1/.test(txt || "") && /Send/.test(txt || "") && /Why you are asked/.test(txt || ""), txt);
+  check("risky button: refusing does nothing", r2.err && /did not allow/.test(r2.text) && (await page.textContent("#out")) === "before", r2.text);
+  r2 = await call("browser_click", { tabId, ref: cm });
+  check("a harmless button is not asked about", !r2.err && !askOpen() && (await page.textContent("#out")) === "Clicked!", r2.text);
+  pr = call("browser_type", { tabId, ref: qRef, text: "typed", submit: true });
+  txt = await answer("deny");
+  r2 = await pr;
+  check("typing with Enter into a form with a Send button is asked about, and refusable", r2.err && /did not allow/.test(r2.text) && /typed/.test(txt || "") && (await page.textContent("#out")) === "Clicked!", r2.text + " | " + txt);
+  pr = call("browser_click", { tabId, ref: sendRef });
+  txt = await answer("once");
+  r2 = await pr;
+  check("risky button: allowing once clicks it", !r2.err && /^Sent:/.test(await page.textContent("#out")), r2.text);
+  pr = call("browser_click", { tabId, ref: sendRef });
+  txt = await answer("site");
+  r2 = await pr;
+  await page.evaluate(() => { document.getElementById("out").textContent = "again"; });
+  r2 = await call("browser_click", { tabId, ref: sendRef });
+  check("allowing for the site for 10 minutes: the next risky click is not asked", !r2.err && !askOpen() && /^Sent:/.test(await page.textContent("#out")), r2.text);
+  await sw.evaluate(async () => { await chrome.storage.session.set({ grants: {} }); });
+  await setBridge({ confirmMode: "all" });
+  pr = call("browser_click", { tabId, ref: cm });
+  txt = await answer("once");
+  r2 = await pr;
+  check("'every action' mode asks even for a harmless button", !r2.err && /Click me/.test(txt || ""), r2.text + " | " + txt);
+  r2 = await call("browser_type", { tabId, ref: ref("Password"), text: "secret" });
+  check("a password field is refused without even asking", r2.err && /password/i.test(r2.text) && !askOpen(), r2.text);
+  const noAnswer = call("browser_click", { tabId, ref: cm });
+  await sw.evaluate(async () => { await chrome.storage.session.set({ grants: {} }); });
+  const pg0 = await (async () => { for (let i = 0; i < 40; i++) { const p = ctx.pages().find((x) => !gone(x) && x.url().includes("confirm.html")); if (p) return p; await new Promise((r) => setTimeout(r, 150)); } })();
+  await pg0.close();
+  r2 = await noAnswer;
+  check("closing the approval window counts as no", r2.err && /did not allow/.test(r2.text), r2.text);
+  await setBridge({ confirmMode: "off" });
+
+  // ---- popup: powers and confirmation setting ----
+  const pop3 = await ctx.newPage();
+  await pop3.goto(`chrome-extension://${extId}/popup.html`);
+  await pop3.locator("#powersBox summary").click();
+  await setBridge({ powers: {} });
+  await pop3.waitForTimeout(300);
+  check("popup lists the five powers, all off by default", (await pop3.locator("#powers input").count()) === 5 && (await pop3.locator("#powers input:checked").count()) === 0);
+  await pop3.locator('#powers input[data-id="uploads"]').click();
+  await pop3.waitForTimeout(300);
+  check("switching a power on in the popup is saved", (await sw.evaluate(async () => (await chrome.storage.local.get({ powers: {} })).powers)).uploads === true);
+  await pop3.selectOption("#confirmMode", "all");
+  await pop3.waitForTimeout(300);
+  check("the confirmation setting is saved", (await sw.evaluate(async () => (await chrome.storage.local.get("confirmMode")).confirmMode)) === "all");
+  await pop3.screenshot({ path: path.join(root, "test", "popup-powers.png") });
+  await pop3.close();
+  await setBridge({ powers: {}, confirmMode: "off" });
+  r = await call("browser_navigate", { tabId, url: base + "/second" });
 
   // each blocked-site preset can be switched on or off
   const { effectiveDeny, hostMatches, PRESETS } = await import(pathToFileURL(path.join(extPath, "defaults.js")).href);
