@@ -39,11 +39,16 @@
   <p id="pairNote" class="note"></p>
 </details>
 
-<details>
+<details id="denyBox">
   <summary>Blocked sites</summary>
-  <p class="note">Claude can never act on these, even in a tab you shared. One per line. <code>*.example.com</code> includes subdomains.</p>
-  <textarea id="deny" rows="6" spellcheck="false"></textarea>
-  <div class="two"><button id="saveDeny" type="button">Save</button><button id="resetDeny" type="button" class="link">Reset to default</button></div>
+  <p class="note">Claude can never act on a blocked site, even in a tab you shared. Switch each one on or off.</p>
+  <ul id="presets" class="presets"></ul>
+  <div class="two"><button id="allOn" type="button" class="link">All on</button><button id="allOff" type="button" class="link">All off</button></div>
+  <label>Your own sites <small>one per line, <code>*.example.com</code> includes subdomains</small>
+    <textarea id="deny" rows="4" spellcheck="false" placeholder="mybank.com&#10;*.internal.example"></textarea>
+  </label>
+  <button id="saveDeny" type="button">Save my sites</button>
+  <p id="denyNote" class="note">Passwords and card numbers are never typed by Claude, whatever you choose here.</p>
 </details>
 
 <details>

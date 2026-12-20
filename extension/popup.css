@@ -36,3 +36,8 @@ input[type=number],input[type=password],textarea{display:block;width:100%;margin
 .two{display:flex;gap:8px;align-items:center;margin-top:8px}
 .log{margin:6px 0 0;padding:0 0 0 18px;font-size:12px;color:var(--mut);max-height:140px;overflow:auto}
 footer{border-top:1px solid var(--line);padding-top:10px;font-size:11px;color:var(--mut)}
+.presets{list-style:none;margin:8px 0;padding:0}
+.presets li{border:1px solid var(--line);border-radius:8px;margin-top:6px;padding:7px 10px}
+.presets .row{margin:0;color:var(--fg);font-size:13px}
+.presets .row small{overflow-wrap:anywhere}
+label small{color:var(--mut)}

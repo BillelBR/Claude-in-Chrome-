@@ -2,3 +2,6 @@ node_modules/
 test/popup.png
 *.log
 .DS_Store
+test/*.jpg
+test/popup-blocked.png
+dist/

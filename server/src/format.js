@@ -1,0 +1,89 @@
+// Turns what the extension sends back into plain text for Claude.
+
+const box = (b) => (b ? `@${b[0]},${b[1]} ${b[2]}×${b[3]}` : "");
+const short = (u, n = 80) => (u.length > n ? u.slice(0, n) + "…" : u);
+
+export function formatSnapshot(r, tabId) {
+  const out = [];
+  let last = null;
+  for (const e of r.elements) {
+    const key = `${e.frame}|${e.region}`;
+    if (key !== last) {
+      const f = e.frame ? r.frames.find((x) => x.index === e.frame) : null;
+      out.push(`\n## ${e.region}${f ? ` · inside iframe ${f.index} (${short(f.url, 60)})` : ""}`);
+      last = key;
+    }
+    const bits = [`[${e.ref}] ${e.role}`];
+    if (e.name) bits.push(JSON.stringify(e.name));
+    if (e.type && e.type !== "text") bits.push(`type=${e.type}`);
+    if (e.sensitive) bits.push("sensitive (value hidden, Claude does not type here)");
+    else if (e.value) bits.push(`value=${JSON.stringify(e.value)}`);
+    if (e.checked != null) bits.push(e.checked ? "checked" : "unchecked");
+    if (e.disabled) bits.push("disabled");
+    if (e.href) bits.push(`-> ${e.href}`);
+    if (e.box) bits.push(box(e.box));
+    if (e.inView === false) bits.push("(off-screen)");
+    out.push(bits.join(" "));
+  }
+  const vp = r.viewport ? ` · viewport ${r.viewport.w}×${r.viewport.h}` : "";
+  const head = `Tab #${tabId}: ${r.title}\n${r.url}\nScroll: ${r.scrollY}px of ${r.scrollHeight}px${vp}\nPositions are @x,y width×height in page pixels (y counts from the top of the page).`;
+  let body = `${out.length ? out.join("\n").trimStart() : "(no interactive elements)"}${r.moreElements ? `\n... ${r.moreElements} more elements not listed` : ""}`;
+  body += `\n\n--- visible text ---\n${r.text}${r.textTruncated ? "\n... (text truncated)" : ""}`;
+  for (const f of r.frames || []) {
+    body += `\n\n--- text inside iframe ${f.index} (${short(f.url, 80)}) ---\n${f.text || "(empty)"}${f.textTruncated ? "\n... (text truncated)" : ""}`;
+  }
+  if (r.skippedFrames) body += `\n\n(${r.skippedFrames} frame(s) were left out: blocked sites such as payment forms, empty or non-web frames, or more than 8 frames.)`;
+  return { head, body };
+}
+
+const pct = (list) => list.map((x) => `${x.value} ${x.share}%`).join(", ") || "none";
+
+function blockLines(nodes, depth, out) {
+  for (const n of nodes) {
+    const bits = [`${"  ".repeat(depth)}- ${n.tag}${n.role ? ` role=${n.role}` : ""} ${box(n.rect)}  ${n.how}`];
+    if (n.pinned) bits.push(n.pinned);
+    if (n.bg) bits.push(`bg ${n.bg}`);
+    const c = [];
+    if (n.links) c.push(`${n.links} links`);
+    if (n.buttons) c.push(`${n.buttons} buttons`);
+    if (n.fields) c.push(`${n.fields} fields`);
+    if (n.images) c.push(`${n.images} images`);
+    if (c.length) bits.push(`[${c.join(", ")}]`);
+    if (n.label) bits.push(JSON.stringify(n.label));
+    out.push(bits.join("  "));
+    blockLines(n.kids || [], depth + 1, out);
+  }
+}
+
+export function formatLayout(r, tabId) {
+  const d = r.design;
+  const L = [];
+  L.push(`Tab #${tabId}: ${r.title}`, r.url);
+  L.push(`Viewport ${r.viewport.w}×${r.viewport.h} (pixel ratio ${r.viewport.dpr}). Page ${r.page.w}×${r.page.h}. Scrolled to ${r.scroll.x},${r.scroll.y}.`);
+  L.push("All rectangles are @x,y width×height in page pixels, y from the top of the page. Blocks are listed in reading order (top to bottom, left to right) and nested by containment.");
+  L.push("", "## Structure");
+  const blocks = [];
+  blockLines(r.blocks, 0, blocks);
+  L.push(...(blocks.length ? blocks : ["(no distinct blocks found)"]));
+  if (r.truncated) L.push("... (more blocks not listed)");
+  L.push("", "## Headings (what stands out)");
+  for (const h of r.headings) L.push(`h${h.level} ${JSON.stringify(h.text)} ${box(h.rect)}  ${h.size} ${h.weight} ${h.font} ${h.color || ""}`);
+  if (!r.headings.length) L.push("(none)");
+  L.push("", "## Images, video, canvas, large icons");
+  for (const i of r.images) L.push(`${i.kind} ${box(i.rect)}${i.alt ? ` alt=${JSON.stringify(i.alt)}` : ""}${i.src ? ` ${i.src}` : ""}`);
+  if (!r.images.length) L.push("(none)");
+  if (r.frames.length) {
+    L.push("", "## Embedded frames (iframes)");
+    for (const f of r.frames) L.push(`iframe ${box(f.rect)} ${f.src}`);
+  }
+  L.push("", "## Design summary");
+  L.push(`Page background: ${d.pageBackground}${d.darkScheme ? " (the browser prefers dark mode)" : ""}`);
+  L.push(`Body text: ${d.bodyText.font}, ${d.bodyText.size}, line height ${d.bodyText.lineHeight}, colour ${d.bodyText.color || "?"}`);
+  L.push(`Fonts (by amount of text): ${pct(d.fonts)}`);
+  L.push(`Text sizes: ${pct(d.sizes)}`);
+  L.push(`Text colours: ${pct(d.textColors)}`);
+  L.push(`Background colours (by area): ${pct(d.backgrounds)}`);
+  L.push(`Accent colours (buttons and links): ${pct(d.accents)}`);
+  L.push(`Corner radii: ${pct(d.radii)}`);
+  return { head: L.slice(0, 3).join("\n"), body: L.slice(3).join("\n") };
+}

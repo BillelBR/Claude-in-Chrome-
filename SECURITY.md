@@ -12,8 +12,8 @@ When you share a tab, you let an AI agent read that page and act in it **as you*
 | Another program on the network | Not reachable: loopback only. |
 | Someone guesses the connection | A 192-bit random token is required (compared in constant time). The server closes a connection that does not send it within 3 seconds. |
 | Claude acts on tabs you did not choose | Every command is checked against the list of shared tabs. The list lives in memory (`storage.session`) and is cleared when Chrome closes. |
-| Claude goes to a sensitive site | Blocked-site list, checked before and after each navigation and at every command. A shared tab that reaches a blocked site is un-shared. |
-| Claude types a password | Refused by the extension. Password values are never returned. |
+| Claude goes to a sensitive site | Blocked-site list (built-in groups you can switch off one by one, plus your own sites), checked before and after each navigation and at every command, and inside every iframe. A shared tab that reaches a blocked site is un-shared; a blocked iframe is skipped. |
+| Claude types a password or card number | Refused by the extension (password fields and card fields: `autocomplete=cc-*`, names like card number, cvc, iban). Their values are never returned. Payment iframes (Stripe, PayPal, Google Pay) are blocked by default. The card-field detection is a best-effort pattern match. |
 | Secrets in logs | The activity log keeps only the action name and host. |
 | Extension abused by a web page | No content scripts and no `externally_connectable`: pages cannot message the extension. Popup messages are accepted only from the extension's own pages. |
 

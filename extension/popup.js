@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, DEFAULT_DENY } from "./defaults.js";
+import { DEFAULT_PORT, PRESETS, effectiveDeny, hostMatches } from "./defaults.js";
 
 const $ = (id) => document.getElementById(id);
 const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } };
@@ -8,7 +8,8 @@ const send = (msg) => chrome.runtime.sendMessage(msg);
 let currentTab = null;
 
 async function render() {
-  const local = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", deny: DEFAULT_DENY });
+  const local = await chrome.storage.local.get({ enabled: false, port: DEFAULT_PORT, token: "", denyOff: [], denyCustom: [] });
+  const deny = effectiveDeny(local.denyOff, local.denyCustom);
   const sess = await chrome.storage.session.get({ shared: {}, status: {}, log: [] });
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTab = tab;
@@ -16,7 +17,30 @@ async function render() {
   $("enabled").checked = local.enabled;
   if (document.activeElement !== $("port")) $("port").value = local.port;
   if (document.activeElement !== $("token")) $("token").value = local.token;
-  if (document.activeElement !== $("deny")) $("deny").value = local.deny.join("\n");
+  if (document.activeElement !== $("deny")) $("deny").value = local.denyCustom.join("\n");
+  const ul0 = $("presets");
+  ul0.textContent = "";
+  for (const p of PRESETS) {
+    const li = document.createElement("li");
+    const lab = document.createElement("label");
+    lab.className = "row";
+    const sp = document.createElement("span");
+    const b = document.createElement("b"); b.textContent = p.label;
+    const sm = document.createElement("small"); sm.textContent = p.patterns.join(", ");
+    sp.append(b, sm);
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.setAttribute("role", "switch"); cb.dataset.id = p.id;
+    cb.checked = !local.denyOff.includes(p.id);
+    cb.setAttribute("aria-label", `Block ${p.label}`);
+    cb.addEventListener("change", async () => {
+      const cur = (await chrome.storage.local.get({ denyOff: [] })).denyOff.filter((x) => x !== p.id);
+      if (!cb.checked) cur.push(p.id);
+      await chrome.storage.local.set({ denyOff: cur });
+    });
+    lab.append(sp, cb);
+    li.append(lab);
+    ul0.append(li);
+  }
 
   // status line
   const st = sess.status || {};
@@ -33,7 +57,7 @@ async function render() {
   const shared = sess.shared || {};
   const btn = $("share");
   const host = hostOf(tab && tab.url);
-  const denied = local.deny.some((p) => { p = p.trim().toLowerCase(); return p.startsWith("*.") ? host === p.slice(2) || host.endsWith("." + p.slice(2)) : host === p; });
+  const denied = hostMatches(host, deny);
   const isShared = tab && shared[tab.id];
   btn.className = "primary" + (isShared ? " stop" : "");
   btn.textContent = isShared ? "Stop sharing this tab" : "Share this tab";
@@ -91,11 +115,13 @@ $("savePair").addEventListener("click", async () => {
   $("pairNote").textContent = "Saved.";
 });
 $("saveDeny").addEventListener("click", async () => {
-  const deny = $("deny").value.split(/\r?\n/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  await chrome.storage.local.set({ deny });
+  const denyCustom = $("deny").value.split(/\r?\n/).map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "")).filter(Boolean);
+  await chrome.storage.local.set({ denyCustom });
+  $("denyNote").textContent = "Saved.";
   render();
 });
-$("resetDeny").addEventListener("click", async () => { await chrome.storage.local.set({ deny: DEFAULT_DENY }); render(); });
+$("allOn").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: [] }); });
+$("allOff").addEventListener("click", async () => { await chrome.storage.local.set({ denyOff: PRESETS.map((p) => p.id) }); });
 
 chrome.storage.onChanged.addListener(render);
 render();

@@ -1,0 +1,36 @@
+name: Release
+
+# Push a tag like v0.2.0 and this builds the download: extension + one-file server, as a zip on the Releases page.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: Tag must match the extension version
+        run: |
+          V=$(node -p "require('./extension/manifest.json').version")
+          [ "v$V" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME does not match manifest version $V"; exit 1; }
+      - run: node scripts/build-server.mjs
+      - name: Pack
+        run: |
+          N="browser-bridge-$GITHUB_REF_NAME"
+          mkdir -p "pack/$N/server"
+          cp -r extension "pack/$N/extension"
+          cp dist/browser-bridge-server.mjs "pack/$N/server/"
+          cp README.md LICENSE SECURITY.md PRIVACY.md "pack/$N/"
+          (cd pack && zip -r "../$N.zip" "$N")
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "browser-bridge-$GITHUB_REF_NAME.zip" dist/browser-bridge-server.mjs --title "Browser Bridge for Claude $GITHUB_REF_NAME" --generate-notes

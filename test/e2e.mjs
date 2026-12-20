@@ -5,7 +5,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -18,7 +18,10 @@ let failed = 0;
 const check = (name, cond, extra = "") => { console.log(`${cond ? "PASS" : "FAIL"}  ${name}${cond ? "" : "  " + extra}`); if (!cond) failed++; };
 
 // ---- a tiny test website ----
-const PAGE = `<!doctype html><title>Bridge test</title><body>
+const PAGE = (port) => `<!doctype html><title>Bridge test</title><body style="margin:0">
+<header style="background:#211d1d;color:#fff;padding:12px"><a href="#top" style="color:#f0f879">Home</a></header>
+<nav><a href="/second">Go second</a></nav>
+<main>
 <h1>Hello bridge</h1>
 <form id=f onsubmit="event.preventDefault();document.getElementById('out').textContent='Sent: '+document.getElementById('q').value+' / '+document.getElementById('c').value">
  <label for=q>Search</label><input id=q name=q placeholder="Type here">
@@ -28,14 +31,21 @@ const PAGE = `<!doctype html><title>Bridge test</title><body>
 </form>
 <button id=b onclick="document.getElementById('out').textContent='Clicked!'">Click me</button>
 <p id=out>nothing yet</p>
-<a href="/second">Go second</a>
-<div style="height:3000px">tall</div>`;
+<label for=cc>Card number</label><input id=cc autocomplete="cc-number" placeholder="Card number">
+<iframe src="http://localhost:${port}/frame" width=400 height=160 title="inner"></iframe>
+</main>
+<div style="height:3000px">tall</div>
+<div style="position:fixed;bottom:0;left:0;right:0;height:40px;background:#f0f879">Fixed bar</div>`;
+const FRAME = `<!doctype html><title>Inner</title><body><h2>Frame says hi</h2>
+<label for=n>Inner name</label><input id=n>
+<button onclick="document.getElementById('fout').textContent='Frame got: '+document.getElementById('n').value">Inner go</button><p id=fout></p>`;
 const srv = http.createServer((req, res) => {
   res.setHeader("content-type", "text/html");
-  res.end(req.url.startsWith("/second") ? "<title>Second page</title><h1>Second</h1>" : PAGE);
+  res.end(req.url.startsWith("/second") ? "<title>Second page</title><h1>Second</h1>" : req.url.startsWith("/frame") ? FRAME : PAGE(srv.address().port));
 }).listen(0, "127.0.0.1");
 await new Promise((r) => srv.once("listening", r));
 const base = `http://127.0.0.1:${srv.address().port}`;
+const webPort = srv.address().port;
 
 // ---- browser with the extension ----
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "bb-home-"));
@@ -44,7 +54,7 @@ const extPath = path.join(root, "extension");
 const ctx = await chromium.launchPersistentContext(profile, {
   headless: false,
   executablePath: process.env.PW_CHROMIUM || undefined,
-  args: [`--disable-extensions-except=${extPath}`, `--load-extension=${extPath}`, "--window-size=1100,800"],
+  args: [`--disable-extensions-except=${extPath}`, `--load-extension=${extPath}`, "--window-size=1100,800", "--host-resolver-rules=MAP accounts.google.com 127.0.0.1"],
 });
 let sw = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
 const extId = new URL(sw.url()).host;
@@ -53,7 +63,7 @@ const extId = new URL(sw.url()).host;
 const PORT = 20000 + Math.floor(Math.random() * 20000);
 const transport = new StdioClientTransport({
   command: process.execPath,
-  args: [path.join(root, "server", "src", "index.js"), "--port", String(PORT), "--extension-id", extId],
+  args: [process.env.BB_SERVER || path.join(root, "server", "src", "index.js"), "--port", String(PORT), "--extension-id", extId],
   env: { ...process.env, BROWSER_BRIDGE_HOME: home },
   stderr: "pipe",
 });
@@ -67,10 +77,11 @@ const call = async (name, args = {}) => {
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check("server lists 10 tools", tools.length === 10, tools.join(","));
+  check("server lists 11 tools", tools.length === 11, tools.join(","));
 
   // not connected yet
   let r = await call("browser_tabs");
+  let r2;
   check("tool says the extension is not connected", r.err && /not connected/i.test(r.text), r.text);
 
   // security: a web page / wrong origin cannot connect
@@ -134,6 +145,37 @@ try {
   r = await call("browser_type", { tabId, ref: q, text: "via enter", submit: true });
   check("type and submit", (await page.textContent("#out")) === "Sent: via enter / blue", await page.textContent("#out"));
 
+  // ---- areas, positions, iframes, card fields ----
+  r = await call("browser_snapshot", { tabId });
+  check("snapshot groups elements by page area", /## header/.test(r.text) && /## nav/.test(r.text) && /## main/.test(r.text), r.text.slice(0, 600));
+  check("snapshot gives positions", /@\d+,\d+ \d+×\d+/.test(r.text), r.text.slice(0, 600));
+  check("snapshot lists the elements inside an iframe", /inside iframe 1/.test(r.text) && /"Inner name"/.test(r.text) && /text inside iframe 1/.test(r.text) && /Frame says hi/.test(r.text), r.text.slice(-900));
+  check("a card number field is shown as sensitive, without value", /"Card number".*sensitive/.test(r.text), r.text);
+  const inName = ref("Inner name"), inGo = ref("Inner go"), card = ref("Card number");
+  r2 = await call("browser_type", { tabId, ref: inName, text: "from claude" });
+  check("type inside an iframe", !r2.err, r2.text);
+  r2 = await call("browser_click", { tabId, ref: inGo });
+  const fr = page.frames().find((f) => f.url().includes("/frame"));
+  check("click inside an iframe", !r2.err && (await fr.textContent("#fout")) === "Frame got: from claude", r2.text + " | " + (await fr.textContent("#fout")));
+  r2 = await call("browser_type", { tabId, ref: card, text: "4242424242424242" });
+  check("typing into a card number field is refused", r2.err && /payment card/i.test(r2.text), r2.text);
+  // a frame that becomes blocked after the snapshot is refused, and a new snapshot leaves it out
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyCustom: ["localhost"] }); });
+  r2 = await call("browser_click", { tabId, ref: inGo });
+  check("an iframe on a blocked site is refused", r2.err && /blocked/i.test(r2.text), r2.text);
+  const r3 = await call("browser_snapshot", { tabId });
+  check("a blocked iframe is left out of the snapshot", !/Inner name/.test(r3.text) && /left out/.test(r3.text) && /Hello bridge/.test(r3.text), r3.text.slice(-500));
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyCustom: [] }); });
+  r = await call("browser_snapshot", { tabId }); // refs again for the steps below
+
+  // ---- seeing the page like a person ----
+  r2 = await call("browser_layout", { tabId });
+  check("layout lists structure in order with positions", /## Structure/.test(r2.text) && /- header.*@0,0/.test(r2.text) && /- nav/.test(r2.text) && /- main/.test(r2.text), r2.text.slice(0, 900));
+  check("layout lists headings, the fixed bar and the iframe", /h1 "Hello bridge"/.test(r2.text) && /fixed/.test(r2.text) && /Embedded frames/.test(r2.text), r2.text);
+  check("layout has a design summary with fonts and colours", /## Design summary/.test(r2.text) && /Fonts \(by amount of text\): /.test(r2.text) && /#211d1d/.test(r2.text) && /#f0f879/.test(r2.text), r2.text.slice(-900));
+  const order = [...r2.text.matchAll(/- (header|nav|main|div\.?\S*)/g)].map((m) => m[1].split(".")[0]);
+  check("layout blocks are in reading order (header, nav, main)", order.indexOf("header") < order.indexOf("nav") && order.indexOf("nav") < order.indexOf("main"), order.join(","));
+
   r = await call("browser_scroll", { tabId, direction: "bottom" });
   check("scroll to the bottom", !r.err && (await page.evaluate(() => scrollY)) > 1000, r.text);
   await call("browser_click", { tabId, ref: btn }); // focus a button (Home inside a text box would move the caret, as in a real browser)
@@ -143,6 +185,29 @@ try {
 
   r = await call("browser_screenshot", { tabId });
   check("screenshot returns a JPEG image", !!r.image && r.image.mimeType === "image/jpeg" && r.image.data.length > 2000, r.text);
+
+  const dims = (t) => { const m = t.match(/Picture (\d+)×(\d+)px/); return m ? [Number(m[1]), Number(m[2])] : [0, 0]; };
+  const [vw, vh] = dims(r.text);
+  check("screenshot reports its size", vw > 300 && vh > 200, r.text);
+  await page.evaluate(() => scrollTo(0, 400));
+  r = await call("browser_screenshot", { tabId, fullPage: true });
+  const [fw, fh] = dims(r.text);
+  fs.writeFileSync(path.join(root, "test", "out-full.jpg"), Buffer.from(r.image.data, "base64"));
+  check("full page screenshot is much taller than the screen", !r.err && fw === vw && fh > vh * 2, `${vw}x${vh} vs ${fw}x${fh} ${r.text}`);
+  check("full page screenshot puts scroll and fixed bar back", (await page.evaluate(() => scrollY)) === 400 && (await page.evaluate(() => getComputedStyle(document.querySelector("div[style*=fixed]")).visibility)) === "visible");
+  r = await call("browser_snapshot", { tabId });
+  const bRef = ref("Click me");
+  r = await call("browser_screenshot", { tabId, ref: bRef });
+  const [cw, ch] = dims(r.text);
+  check("element screenshot is only that element", !r.err && cw > 20 && cw < vw / 2 && ch > 10 && ch < 150, r.text);
+  fs.writeFileSync(path.join(root, "test", "out-ref.jpg"), Buffer.from(r.image.data, "base64"));
+  r = await call("browser_screenshot", { tabId, annotate: true });
+  fs.writeFileSync(path.join(root, "test", "out-annotated.jpg"), Buffer.from(r.image.data, "base64"));
+  check("annotated screenshot returns the picture and the list of marked refs", !r.err && !!r.image && /Marked elements/.test(r.text) && /\[e\d+\]/.test(r.text), r.text);
+  check("the marks are removed from the page afterwards", (await page.evaluate(() => !document.getElementById("__bb_marks"))) && (await fr.evaluate(() => !document.getElementById("__bb_marks"))));
+  r = await call("browser_screenshot", { tabId, fullPage: true, annotate: true });
+  check("two picture options at once are refused", r.err, r.text);
+  await page.evaluate(() => scrollTo(0, 0));
 
   r = await call("browser_snapshot", { tabId });
   const link = ref("Go second");
@@ -158,8 +223,33 @@ try {
   r = await call("browser_wait", { tabId, text: "Second", ms: 2000 });
   check("wait for text", /appeared/.test(r.text), r.text);
 
+  // each blocked-site preset can be switched on or off
+  const { effectiveDeny, hostMatches, PRESETS } = await import(pathToFileURL(path.join(extPath, "defaults.js")).href);
+  check("all presets are on by default and match their sites", PRESETS.length >= 6 && hostMatches("www.paypal.com", effectiveDeny()) && hostMatches("js.stripe.com", effectiveDeny()) && hostMatches("accounts.google.com", effectiveDeny()) && !hostMatches("notpaypal.com", effectiveDeny()));
+  check("a preset switched off no longer matches, the others still do", !hostMatches("www.paypal.com", effectiveDeny(["paypal"])) && hostMatches("accounts.google.com", effectiveDeny(["paypal"])));
+  check("own sites are added, with subdomains", hostMatches("a.bank.test", effectiveDeny([], ["*.bank.test"])) && hostMatches("bank.test", effectiveDeny([], ["*.bank.test"])));
+  r = await call("browser_navigate", { tabId, url: `http://accounts.google.com:${webPort}/second` });
+  check("a preset site (Google sign-in) is refused", r.err && /blocked/i.test(r.text), r.text);
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyOff: ["google"] }); });
+  r = await call("browser_navigate", { tabId, url: `http://accounts.google.com:${webPort}/second` });
+  check("after that preset is switched off, the site is allowed", !r.err && /Second page/.test(r.text), r.text);
+  r = await call("browser_navigate", { tabId, url: base + "/second" });
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyOff: [] }); });
+  const pop2 = await ctx.newPage();
+  await pop2.goto(`chrome-extension://${extId}/popup.html`);
+  await pop2.locator("#denyBox summary").click();
+  check("popup shows one switch per preset, all on", (await pop2.locator("#presets input").count()) === PRESETS.length && (await pop2.locator("#presets input:checked").count()) === PRESETS.length);
+  await pop2.locator('#presets input[data-id="paypal"]').click();
+  await pop2.waitForTimeout(300);
+  check("switching a preset off in the popup is saved", JSON.stringify((await sw.evaluate(async () => (await chrome.storage.local.get({ denyOff: [] })).denyOff))) === '["paypal"]');
+  await pop2.screenshot({ path: path.join(root, "test", "popup-blocked.png") });
+  await pop2.locator('#presets input[data-id="paypal"]').click();
+  await pop2.waitForTimeout(300);
+  check("and back on", (await sw.evaluate(async () => (await chrome.storage.local.get({ denyOff: [] })).denyOff)).length === 0);
+  await pop2.close();
+
   // blocked list
-  await sw.evaluate(async () => { await chrome.storage.local.set({ deny: ["127.0.0.1"] }); });
+  await sw.evaluate(async () => { await chrome.storage.local.set({ denyCustom: ["127.0.0.1"] }); });
   r = await call("browser_snapshot", { tabId });
   check("a blocked site is refused and sharing stops", r.err && /blocked/i.test(r.text), r.text);
   r = await call("browser_tabs");
